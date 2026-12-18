@@ -93,7 +93,7 @@ cmd_run() {
     --model-dir "$MODEL_DIR" \
     --model-id "$MODEL_ID" \
     --draft-k "$DRAFT_K" \
-    "${EXTRA_ARGS[@]}"
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 }
 
 cmd_start() {
@@ -104,7 +104,7 @@ cmd_start() {
     --model-dir "$MODEL_DIR" \
     --model-id "$MODEL_ID" \
     --draft-k "$DRAFT_K" \
-    "${EXTRA_ARGS[@]}" \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   for _ in $(seq 1 240); do
