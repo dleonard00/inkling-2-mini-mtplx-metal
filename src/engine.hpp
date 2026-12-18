@@ -42,7 +42,7 @@ struct LayerDiag {
 class Inkling2Engine {
 public:
     static constexpr uint32_t MAX_SLOTS = 4;
-    static constexpr uint32_t MAX_GLOBAL_CTX = 32768;
+    uint32_t max_global_ctx = 32768; // Runtime configurable via INK_MAX_CTX (up to 131072 for 128K multi-turn!)
     static constexpr uint32_t MAX_M = 4096;
     static constexpr uint32_t MAX_VERIFY_B = 16;
     static constexpr uint32_t MAX_SPLITS = 16;
@@ -111,6 +111,10 @@ public:
     MMPipeline* p_moe_dn_mx_nax = nullptr;
     MMPipeline* p_moe_combine = nullptr;
     MMPipeline* p_moe_combine_sconv = nullptr;
+    // Move 37 R4 Barrier-Wave Reduction: fused kv_sconv + qkv_prep (-48 barriers, -96 dispatches, 40-160 TGs parallel!)
+    MMPipeline* p_kv_sconv_qkv_prep = nullptr;
+    uint32_t fuse_mask = 1u; // bit0=kv_sconv_qkv_prep(-48 barriers, -96 dispatches)
+    uint32_t moe_nax_min = 33u;
     // DSpark pipelines
     MMPipeline* p_dsp_fuse = nullptr;
     MMPipeline* p_dsp_init_blk = nullptr;
@@ -139,6 +143,20 @@ public:
     MMPipeline* p_gemm_q4_bf16_nax = nullptr;
     MMPipeline* p_gemm_q4_nax_sk = nullptr;
     MMPipeline* p_quant_q4 = nullptr;
+    // Native NVFP4 DFlash2 pipelines
+    MMPipeline* p_gemm_nvfp4_bf16_nax = nullptr;
+    MMPipeline* p_gemm_nvfp4_nax_sk = nullptr;
+    MMPipeline* p_df2_pack_taps = nullptr;
+    MMPipeline* p_df2_norm16 = nullptr;
+    MMPipeline* p_df2_embed_norm = nullptr;
+    MMPipeline* p_df2_conv0 = nullptr;
+    MMPipeline* p_df2_conv1_norm = nullptr;
+    MMPipeline* p_df2_prep_batch = nullptr;
+    MMPipeline* p_df2_attn_batch = nullptr;
+    MMPipeline* p_df2_silu = nullptr;
+    MMPipeline* p_df2_topk16_p1 = nullptr;
+    MMPipeline* p_df2_topk16_p2 = nullptr;
+    MMPipeline* p_df2_edges_nvfp4 = nullptr;
 
     // Separate KV & Conv caches per VISIT (0..47)
     ergo::Slice k_cache[N_VISITS];
@@ -158,6 +176,10 @@ public:
     ergo::Slice dsp_ctx_k[DSP_LAYERS]; // [MAX_SLOTS, 8, 1024, 128] BF16
     ergo::Slice dsp_ctx_v[DSP_LAYERS]; // [MAX_SLOTS, 8, 1024, 128] BF16
     ergo::Slice dsp_f_rnn[MAX_SLOTS];  // [H] BF16
+    // DFlash2 per-slot context KV ring ([MAX_SLOTS, 8, 2176, 128] BF16)
+    ergo::Slice df2_ctx_k[DF2_LAYERS];
+    ergo::Slice df2_ctx_v[DF2_LAYERS];
+    uint32_t df2_from[MAX_SLOTS] = {};
     uint32_t dsp_committed[MAX_SLOTS] = {};
 
     // Per-slot token position & adaptive DSpark acceptance EMA
@@ -236,16 +258,51 @@ public:
     ergo::Slice dsp_grp_idx;     // [1024] u32
     ergo::Slice dsp_grp_sum;     // [1024] F32
 
+    // DFlash2 scratch
+    static constexpr uint32_t DF2_OBS_CHUNK = 512;
+    ergo::Slice df2_taps_packed;  // [DF2_OBS_CHUNK, 4 * H] BF16
+    ergo::Slice df2_fcx;          // [DF2_OBS_CHUNK, H] BF16
+    ergo::Slice df2_hctx;         // [DF2_OBS_CHUNK, H] BF16
+    ergo::Slice df2_kv_tmp;       // [DF2_OBS_CHUNK, 2048] BF16
+    ergo::Slice df2_ids;          // [32] U32
+    ergo::Slice df2_R;            // [32, H] F32
+    ergo::Slice df2_x;            // [32, H] BF16
+    ergo::Slice df2_xc;           // [32, H] BF16
+    ergo::Slice df2_dyn;          // [32, 576] BF16
+    ergo::Slice df2_qkv;          // [32, 6144] BF16
+    ergo::Slice df2_q;            // [32, 4096] BF16
+    ergo::Slice df2_attn_out;     // [32, 4096] BF16
+    ergo::Slice df2_y;            // [32, H] BF16
+    ergo::Slice df2_gu;           // [32, 2 * DF2_INTER] BF16
+    ergo::Slice df2_act;          // [32, DF2_INTER] BF16
+    ergo::Slice df2_head_in;      // [32, H] BF16
+    ergo::Slice df2_short_logits; // [32, DF2_SHORTLIST] F32
+    ergo::Slice df2_topk_tmp_v;   // [32, 256] F32
+    ergo::Slice df2_topk_tmp_i;   // [32, 256] U32
+    ergo::Slice df2_uv;           // [32, 16] F32
+    ergo::Slice df2_ui;           // [32, 16] U32
+    ergo::Slice df2_sel_h;        // [32, DF2_RANK] BF16
+    ergo::Slice df2_edge_probs;   // [4, 7, 16, 16] F32
+    ergo::Slice df2_edge_logits;  // [4, 7, 16, 16] F32
+
     bool use_q4_draft_head = true;
+    bool use_df2_bf16_head = false;
+    bool has_drafter() const { return weights.dflash2.loaded || weights.dspark.loaded; }
+    const char* drafter_name() const {
+        if (weights.dflash2.loaded) return "dflash2-nvfp4";
+        if (weights.dspark.loaded)  return "dspark";
+        return "none";
+    }
+    bool max_tree_b_overridden = false;
     bool use_q4_dspark_layers = true;
     bool use_q8_markov = true;
     bool use_q4_markov = false;   // Exact Q8 Markov wins +3.09 tok/s over Q4 Markov in A/B!
     bool use_bayes_pruner = true; // Move 37 #1: Per-Block Draft-Confidence Bayes-Optimal Depth Pruner!
     int draft_k = 7;
-    int max_tree_br = 0;          // 0 = auto (BR=1 for T=0 greedy, BR=2 for T>0 stochastic!); env INK_MAX_TREE_BR=1..4 overrides
+    int max_tree_br = 2;          // Move 37 R3/R4: BR=2 Bayes-Optimal Tree; env INK_MAX_TREE_BR=0..4 overrides
     int max_tree_b  = 8;          // Max verify batch B for tree verify (env INK_MAX_TREE_B=8..16)
-    int c4_max_m    = 16;         // Max verify batch M_tot in c4 (16 keeps 1 single BM=16 tile! env INK_C4_MAX_M=12..32)
-    float tree_moe_penalty_ms = 1.6f; // MoE extra-expert verify penalty when n_br >= 2 (env INK_TREE_PENALTY_MS)
+    int c4_max_m    = 32;         // Max verify batch M_tot in c4 (unembed_nax_m32 reads 922 MB ONCE for M<=32! env INK_C4_MAX_M=8..32)
+    float tree_moe_penalty_ms = 0.8f; // MoE extra-expert verify penalty when n_br >= 2 (env INK_TREE_PENALTY_MS)
     // Online self-calibrating verify latency table (ms) for B = 1..16 (exact M5 Max Wave 2A curve; one-shot auto-scales on M5 Ultra!)
     float t_verify_ema[17] = {
         0.0f,
@@ -253,8 +310,8 @@ public:
         28.60f, 30.25f, 31.90f, 33.63f, 35.00f, 36.36f, 37.73f, 39.10f
     };
     bool t_verify_scaled = false;
-    float t_prop_ema = 2.61f;
-    float prop_batch_ms_ema = 3.0f;
+    float t_prop_ema = 2.45f;
+    float prop_batch_ms_ema = 2.85f;
     float batch_base_ms_ema = 15.0f;
     float batch_per_tok_ms_ema = 1.48f;
     bool batch_ms_scaled = false;
@@ -275,8 +332,76 @@ public:
     struct TreeVerifyLayout {
         bool enabled = false;
         uint32_t base_pos = 0;
-        uint32_t br_off[4] = {0, 0, 0, 0};
+        uint32_t anc_lo[16] = {};
+        uint32_t anc_hi[16] = {};
+        uint32_t conv_taps[16] = {};
+
+        void build_from_parents(uint32_t B, const int* parent, const uint32_t* depth) {
+            for (uint32_t i = 0u; i < B && i < 16u; ++i) {
+                uint32_t lo = 0u, hi = 0u;
+                int cur = (int)i;
+                while (cur >= 0) {
+                    uint32_t dk = depth[cur];
+                    if (dk < 4u) lo |= ((uint32_t)cur << (dk * 8u));
+                    else if (dk < 8u) hi |= ((uint32_t)cur << ((dk - 4u) * 8u));
+                    cur = parent[cur];
+                }
+                anc_lo[i] = lo;
+                anc_hi[i] = hi;
+                int p1 = parent[i];
+                int p2 = (p1 >= 0) ? parent[p1] : -1;
+                int p3 = (p2 >= 0) ? parent[p2] : -1;
+                uint32_t i2 = (p1 >= 0) ? (3u + (uint32_t)p1) : 2u;
+                uint32_t i1 = (p2 >= 0) ? (3u + (uint32_t)p2) : ((p1 >= 0) ? 2u : 1u);
+                uint32_t i0 = (p3 >= 0) ? (3u + (uint32_t)p3) : ((p2 >= 0) ? 2u : ((p1 >= 0) ? 1u : 0u));
+                conv_taps[i] = i0 | (i1 << 8u) | (i2 << 16u);
+            }
+        }
     };
+    struct Df2Calib {
+        float slope = 1.0f;
+        float bias  = 0.0f;
+        void reset() { slope = 1.0f; bias = 0.0f; }
+        float prob(float raw_p) const {
+            float p = std::clamp(raw_p, 1e-4f, 1.0f - 1e-4f);
+            float lp = std::log(p / (1.0f - p));
+            float z = std::clamp(slope * lp + bias, -12.0f, 12.0f);
+            return 1.0f / (1.0f + std::exp(-z));
+        }
+        void update(float raw_p, bool hit) {
+            float p = std::clamp(raw_p, 0.01f, 0.99f);
+            float lp = std::log(p / (1.0f - p));
+            float q = prob(p);
+            float err = (hit ? 1.0f : 0.0f) - q;
+            constexpr float lr = 0.06f;
+            bias  = std::clamp(bias  + lr * err - 0.002f * bias, -2.5f, 2.5f);
+            slope = std::clamp(slope + lr * err * lp - 0.002f * (slope - 1.0f), 0.35f, 2.5f);
+        }
+    };
+    Df2Calib df2_calib[MAX_SLOTS];
+    uint64_t slot_seed[MAX_SLOTS] = {0x123456789ABCDEF0ull, 0x23456789ABCDEF01ull,
+                                     0x3456789ABCDEF012ull, 0x456789ABCDEF0123ull};
+    uint64_t seed_nonce = 1ull;
+    float df2_gumbel_alpha = 1.0f;
+    float df2_gumbel_beta  = 1.25f;
+
+    static inline uint64_t splitmix64(uint64_t x) {
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    }
+    static inline uint64_t gumbel_pos_key(uint64_t seed, uint32_t pos) {
+        return splitmix64(seed ^ ((uint64_t)pos * 0xD1B54A32D192ED03ull));
+    }
+    static inline float gumbel_noise(uint64_t pos_key, uint32_t tok) {
+        uint64_t h = splitmix64(pos_key ^ ((uint64_t)tok * 0x9E3779B97F4A7C15ull));
+        double u = ((double)(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+        return (float)(-std::log(-std::log(u)));
+    }
+    void set_slot_seed(uint32_t slot, uint64_t seed) {
+        if (slot < MAX_SLOTS) slot_seed[slot] = seed;
+    }
     ProfileStats stats;
     std::mt19937 rng{42};
 
@@ -305,11 +430,15 @@ public:
         dp(p_moe_gu_nv_b1); dp(p_moe_dn_nv_b1); dp(p_moe_gu_nv_grp); dp(p_moe_dn_nv_grp); dp(p_moe_gu_nv_nax); dp(p_moe_dn_nv_nax);
         dp(p_moe_gu_mx_b1); dp(p_moe_dn_mx_b1); dp(p_moe_gu_mx_grp); dp(p_moe_dn_mx_grp); dp(p_moe_gu_mx_nax); dp(p_moe_dn_mx_nax);
         dp(p_moe_combine); dp(p_moe_combine_sconv);
+        dp(p_kv_sconv_qkv_prep);
         dp(p_dsp_fuse); dp(p_dsp_init_blk); dp(p_dsp_split_qkv); dp(p_dsp_qkv_rope);
         dp(p_dsp_attn); dp(p_dsp_res_norm); dp(p_dsp_res_norm_sk); dp(p_dsp_swiglu);
         dp(p_dsp_rnn); dp(p_dsp_rnn_fast); dp(p_dsp_rnn_fast_batch); dp(p_dsp_mk_logits); dp(p_dsp_mk_logits_q8); dp(p_dsp_mk_logits_q8_batch); dp(p_dsp_mk_logits_q4); dp(p_dsp_mk_logits_q4_batch); dp(p_dsp_mk_reduce); dp(p_dsp_mk_reduce_batch);
         dp(p_dsp_mk_logits_q8_top4); dp(p_dsp_mk_logits_q4_top4); dp(p_dsp_mk_reduce_top4);
         dp(p_gemm_q4_nax); dp(p_gemm_q4_bf16_nax); dp(p_gemm_q4_nax_sk); dp(p_quant_q4);
+        dp(p_gemm_nvfp4_bf16_nax); dp(p_gemm_nvfp4_nax_sk); dp(p_df2_pack_taps); dp(p_df2_norm16);
+        dp(p_df2_embed_norm); dp(p_df2_conv0); dp(p_df2_conv1_norm); dp(p_df2_prep_batch);
+        dp(p_df2_attn_batch); dp(p_df2_silu); dp(p_df2_topk16_p1); dp(p_df2_topk16_p2); dp(p_df2_edges_nvfp4);
         mm_destroy(ctx);
         ctx = nullptr;
     }
@@ -389,6 +518,7 @@ public:
         p_moe_dn_mx_nax      = mp("ink_moe_down_mxfp8_nax");
         p_moe_combine        = mp("ink_moe_combine_f32");
         p_moe_combine_sconv  = mp("ink_moe_combine_mlp_sconv");
+        p_kv_sconv_qkv_prep  = mp("ink_kv_sconv_qkv_prep");
 
         p_dsp_fuse           = mp("ink_dspark_fuse_taps");
         p_dsp_init_blk       = mp("ink_dspark_init_block");
@@ -411,23 +541,61 @@ public:
         p_dsp_mk_logits_q8_top4 = mp("ink_dspark_markov_logits_q8_top4");
         p_dsp_mk_logits_q4_top4 = mp("ink_dspark_markov_logits_q4_top4");
         p_dsp_mk_reduce_top4    = mp("ink_dspark_markov_reduce_top4");
-        // Auto-detect Apple Ultra (80-core, ~2x DRAM BW): lower MoE extra-expert penalty (0.8 ms) makes BR=2 tree win on BOTH T=0 and T>0!
+        // Auto-detect Apple Ultra (80-core, ~2x DRAM BW): load exact M5 Ultra measured latency curve!
         {
             char brand[128] = {};
             size_t blen = sizeof(brand);
             if (sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && std::strstr(brand, "Ultra")) {
                 max_tree_br = 2;
+                max_tree_b  = 8; // B<=8 stays on fast FP32 gemv_mb58 (256/256 exact AR parity); T>0 auto-expands to 12!
                 tree_moe_penalty_ms = 0.8f;
+                use_df2_bf16_head = true; // 144 MiB BF16 32K head = 0.145ms on 990 GB/s M5 Ultra (+12.3 agg tok/s on c4!)
+                const float ultra_ver[17] = {
+                    0.0f,
+                    12.44f, 13.85f, 15.46f, 16.58f, 17.64f, 18.45f, 19.33f, 20.16f,
+                    21.60f, 23.00f, 24.40f, 25.82f, 26.70f, 27.55f, 28.40f, 29.23f
+                };
+                for (int bi = 0; bi <= 16; ++bi) t_verify_ema[bi] = ultra_ver[bi];
+                t_prop_ema = 1.60f;
+                prop_batch_ms_ema = 2.00f;
+                batch_base_ms_ema = 12.40f;
+                batch_per_tok_ms_ema = 1.02f;
             }
         }
         if (const char* e = std::getenv("INK_MAX_TREE_BR")) max_tree_br = std::clamp(std::atoi(e), 0, 4);
-        if (const char* e = std::getenv("INK_MAX_TREE_B"))  max_tree_b  = std::clamp(std::atoi(e), 8, 16);
+        if (const char* e = std::getenv("INK_MAX_TREE_B")) {
+            max_tree_b = std::clamp(std::atoi(e), 8, 16);
+            max_tree_b_overridden = true;
+        }
+        if (const char* e = std::getenv("INK_DF2_GUMBEL_ALPHA")) df2_gumbel_alpha = std::clamp((float)std::atof(e), 0.0f, 2.0f);
+        if (const char* e = std::getenv("INK_DF2_GUMBEL_BETA"))  df2_gumbel_beta  = std::clamp((float)std::atof(e), 0.2f, 5.0f);
         if (const char* e = std::getenv("INK_C4_MAX_M"))    c4_max_m    = std::clamp(std::atoi(e), 8, 32);
         if (const char* e = std::getenv("INK_TREE_PENALTY_MS")) tree_moe_penalty_ms = std::clamp((float)std::atof(e), 0.0f, 10.0f);
+        if (const char* e = std::getenv("INK_FUSE_BARRIERS")) fuse_mask = (uint32_t)std::atoi(e);
+        if (const char* e = std::getenv("INK_MOE_NAX_MIN"))   moe_nax_min = (uint32_t)std::clamp(std::atoi(e), 9, 65);
+        if (const char* e = std::getenv("INK_DF2_BF16_HEAD")) use_df2_bf16_head = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("INK_NO_BAYES_PRUNER")) use_bayes_pruner = (std::atoi(e) == 0);
+        if (const char* e = std::getenv("INK_MAX_CTX")) {
+            uint32_t req_ctx = (uint32_t)std::clamp(std::atoi(e), 4096, 131072);
+            max_global_ctx = ((req_ctx + 1023u) / 1024u) * 1024u;
+        }
         p_gemm_q4_nax        = mp("ink_gemm_q4_nax_m16");
         p_gemm_q4_bf16_nax   = mp("ink_gemm_q4_bf16_nax_m16");
         p_gemm_q4_nax_sk     = mp("ink_gemm_q4_nax_sk");
         p_quant_q4           = mp("ink_quantize_bf16_to_q4");
+        p_gemm_nvfp4_bf16_nax = mp("ink_gemm_nvfp4_bf16_nax_m16");
+        p_gemm_nvfp4_nax_sk   = mp("ink_gemm_nvfp4_nax_sk");
+        p_df2_pack_taps       = mp("ink_df2_pack_taps");
+        p_df2_norm16          = mp("ink_df2_norm16");
+        p_df2_embed_norm      = mp("ink_df2_embed_norm");
+        p_df2_conv0           = mp("ink_df2_conv0");
+        p_df2_conv1_norm      = mp("ink_df2_conv1_norm");
+        p_df2_prep_batch      = mp("ink_df2_prep_batch");
+        p_df2_attn_batch      = mp("ink_df2_attn_batch");
+        p_df2_silu            = mp("ink_df2_silu");
+        p_df2_topk16_p1       = mp("ink_df2_topk16_pass1");
+        p_df2_topk16_p2       = mp("ink_df2_topk16_pass2");
+        p_df2_edges_nvfp4     = mp("ink_df2_edges_nvfp4");
 
         at = mm_argtable_create(ctx, 20);
 
@@ -438,11 +606,13 @@ public:
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[engine] Weights loaded in %.2fs\n", load_s);
 
-        // Allocate KV cache & conv states for all 48 visits (exact ~7.28 GiB -> 7.44 GiB hint, zero tail waste!)
-        kv_arena = std::make_unique<ergo::MetalArena>(ctx, 2ull << 30, 7616ull << 20, false, false);
+        // Allocate KV cache & conv states for all 48 visits (exact dynamic sizing for 32K..128K!)
+        size_t glob_kv_bytes = (size_t)MAX_SLOTS * 8u * 2u * HKV * max_global_ctx * HD * 2ull;
+        size_t kv_hint = glob_kv_bytes + (weights.dflash2.loaded ? (3680ull << 20) : (3520ull << 20));
+        kv_arena = std::make_unique<ergo::MetalArena>(ctx, 2ull << 30, kv_hint, false, false);
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             uint32_t l = VISIT_ORDER[v];
-            uint32_t ring = weights.layers[l].is_global ? MAX_GLOBAL_CTX : SWA_RING;
+            uint32_t ring = weights.layers[l].is_global ? max_global_ctx : SWA_RING;
             size_t kv_bytes = (size_t)MAX_SLOTS * HKV * ring * HD * 2ull;
             k_cache[v]      = kv_arena->alloc(kv_bytes);
             v_cache[v]      = kv_arena->alloc(kv_bytes);
@@ -455,13 +625,21 @@ public:
             xp_attn[v]      = kv_arena->alloc((size_t)MAX_SLOTS * (3u + MAX_VERIFY_B) * H * 4ull);
             xp_mlp[v]       = kv_arena->alloc((size_t)MAX_SLOTS * (3u + MAX_VERIFY_B) * H * 4ull);
         }
-        for (uint32_t dl = 0; dl < DSP_LAYERS; ++dl) {
-            size_t dkv_b = (size_t)MAX_SLOTS * HKV * SWA_WIN * HD * 2ull;
-            dsp_ctx_k[dl] = kv_arena->alloc(dkv_b);
-            dsp_ctx_v[dl] = kv_arena->alloc(dkv_b);
-        }
-        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
-            dsp_f_rnn[s] = kv_arena->alloc((size_t)H * 2ull);
+        if (weights.dflash2.loaded) {
+            for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                size_t dkv_b = (size_t)MAX_SLOTS * DF2_HKV * DF2_RING * DF2_HD * 2ull;
+                df2_ctx_k[dl] = kv_arena->alloc(dkv_b);
+                df2_ctx_v[dl] = kv_arena->alloc(dkv_b);
+            }
+        } else {
+            for (uint32_t dl = 0; dl < DSP_LAYERS; ++dl) {
+                size_t dkv_b = (size_t)MAX_SLOTS * HKV * SWA_WIN * HD * 2ull;
+                dsp_ctx_k[dl] = kv_arena->alloc(dkv_b);
+                dsp_ctx_v[dl] = kv_arena->alloc(dkv_b);
+            }
+            for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+                dsp_f_rnn[s] = kv_arena->alloc((size_t)H * 2ull);
+            }
         }
 
         // Allocate scratch arena (exact 1.29 GiB -> 1.31 GiB hint, zero tail waste!)
@@ -511,32 +689,61 @@ public:
         capture_taps   = scratch_arena->alloc((size_t)DSP_N_TAPS * MAX_M * H * 2ull);
         diag_buf       = scratch_arena->alloc((size_t)8u * H * 2ull);
 
-        dsp_ctx_mixed  = scratch_arena->alloc((size_t)MAX_M * H * 2ull);
-        dsp_ctx_kv_raw = scratch_arena->alloc((size_t)MAX_M * 2048ull * 2ull);
-        dsp_ctx_k_tmp  = scratch_arena->alloc((size_t)MAX_M * 1024ull * 2ull);
-        dsp_ctx_v_tmp  = scratch_arena->alloc((size_t)MAX_M * 1024ull * 2ull);
-        dsp_anchor_emb = scratch_arena->alloc((size_t)MAX_SLOTS * H * 2ull);
-        dsp_x          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * H * 2ull);
-        dsp_norm       = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * H * 2ull);
-        dsp_qkv_raw    = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 5120ull * 2ull);
-        dsp_q          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 3072ull * 2ull);
-        dsp_k          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 1024ull * 2ull);
-        dsp_v          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 1024ull * 2ull);
-        dsp_attn_out   = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 3072ull * 2ull);
-        dsp_delta      = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * H * 2ull);
-        dsp_gate       = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * DSP_INTER * 2ull);
-        dsp_up         = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * DSP_INTER * 2ull);
-        dsp_swiglu     = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * DSP_INTER * 2ull);
-        dsp_base_logits= scratch_arena->alloc((size_t)MAX_SLOTS * 8u * VOCAB * 4ull);
-        dsp_rnn_state  = scratch_arena->alloc((size_t)MAX_SLOTS * DSP_RANK * 2ull);
-        dsp_kappa_y    = scratch_arena->alloc((size_t)MAX_SLOTS * 8ull * 768ull * 4ull);
-        dsp_kappa_f    = scratch_arena->alloc((size_t)MAX_SLOTS * 768ull * 4ull);
-        dsp_latent     = scratch_arena->alloc((size_t)MAX_SLOTS * DSP_RANK * 2ull);
-        dsp_draft_toks = scratch_arena->alloc((size_t)MAX_SLOTS * 32ull);
-        dsp_draft_conf = scratch_arena->alloc((size_t)MAX_SLOTS * 32ull);
-        dsp_grp_val    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
-        dsp_grp_idx    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
-        dsp_grp_sum    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
+        if (weights.dflash2.loaded) {
+            df2_taps_packed  = scratch_arena->alloc((size_t)DF2_OBS_CHUNK * 4u * H * 2ull);
+            df2_fcx          = scratch_arena->alloc((size_t)DF2_OBS_CHUNK * H * 2ull);
+            df2_hctx         = scratch_arena->alloc((size_t)DF2_OBS_CHUNK * H * 2ull);
+            df2_kv_tmp       = scratch_arena->alloc((size_t)DF2_OBS_CHUNK * 2048ull * 2ull);
+            df2_ids          = scratch_arena->alloc(32ull * 4ull);
+            df2_R            = scratch_arena->alloc(32ull * H * 4ull);
+            df2_x            = scratch_arena->alloc(32ull * H * 2ull);
+            df2_xc           = scratch_arena->alloc(32ull * H * 2ull);
+            df2_dyn          = scratch_arena->alloc(32ull * 576ull * 2ull);
+            df2_qkv          = scratch_arena->alloc(32ull * 6144ull * 2ull);
+            df2_q            = scratch_arena->alloc(32ull * 4096ull * 2ull);
+            df2_attn_out     = scratch_arena->alloc(32ull * 4096ull * 2ull);
+            df2_y            = scratch_arena->alloc(32ull * H * 2ull);
+            df2_gu           = scratch_arena->alloc(32ull * 2u * DF2_INTER * 2ull);
+            df2_act          = scratch_arena->alloc(32ull * DF2_INTER * 2ull);
+            df2_head_in      = scratch_arena->alloc(32ull * H * 2ull);
+            df2_short_logits = scratch_arena->alloc(32ull * DF2_SHORTLIST * 4ull);
+            df2_topk_tmp_v   = scratch_arena->alloc(32ull * 256ull * 4ull);
+            df2_topk_tmp_i   = scratch_arena->alloc(32ull * 256ull * 4ull);
+            df2_uv           = scratch_arena->alloc(32ull * 16ull * 4ull);
+            df2_ui           = scratch_arena->alloc(32ull * 16ull * 4ull);
+            df2_sel_h        = scratch_arena->alloc(32ull * DF2_RANK * 2ull);
+            df2_edge_probs   = scratch_arena->alloc(4ull * 7ull * 16ull * 16ull * 4ull);
+            df2_edge_logits  = scratch_arena->alloc(4ull * 7ull * 16ull * 16ull * 4ull);
+            t_prop_ema = 1.25f;
+            prop_batch_ms_ema = 1.45f;
+        } else {
+            dsp_ctx_mixed  = scratch_arena->alloc((size_t)MAX_M * H * 2ull);
+            dsp_ctx_kv_raw = scratch_arena->alloc((size_t)MAX_M * 2048ull * 2ull);
+            dsp_ctx_k_tmp  = scratch_arena->alloc((size_t)MAX_M * 1024ull * 2ull);
+            dsp_ctx_v_tmp  = scratch_arena->alloc((size_t)MAX_M * 1024ull * 2ull);
+            dsp_anchor_emb = scratch_arena->alloc((size_t)MAX_SLOTS * H * 2ull);
+            dsp_x          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * H * 2ull);
+            dsp_norm       = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * H * 2ull);
+            dsp_qkv_raw    = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 5120ull * 2ull);
+            dsp_q          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 3072ull * 2ull);
+            dsp_k          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 1024ull * 2ull);
+            dsp_v          = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 1024ull * 2ull);
+            dsp_attn_out   = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * 3072ull * 2ull);
+            dsp_delta      = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * H * 2ull);
+            dsp_gate       = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * DSP_INTER * 2ull);
+            dsp_up         = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * DSP_INTER * 2ull);
+            dsp_swiglu     = scratch_arena->alloc((size_t)MAX_SLOTS * 8u * DSP_INTER * 2ull);
+            dsp_base_logits= scratch_arena->alloc((size_t)MAX_SLOTS * 8u * VOCAB * 4ull);
+            dsp_rnn_state  = scratch_arena->alloc((size_t)MAX_SLOTS * DSP_RANK * 2ull);
+            dsp_kappa_y    = scratch_arena->alloc((size_t)MAX_SLOTS * 8ull * 768ull * 4ull);
+            dsp_kappa_f    = scratch_arena->alloc((size_t)MAX_SLOTS * 768ull * 4ull);
+            dsp_latent     = scratch_arena->alloc((size_t)MAX_SLOTS * DSP_RANK * 2ull);
+            dsp_draft_toks = scratch_arena->alloc((size_t)MAX_SLOTS * 32ull);
+            dsp_draft_conf = scratch_arena->alloc((size_t)MAX_SLOTS * 32ull);
+            dsp_grp_val    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
+            dsp_grp_idx    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
+            dsp_grp_sum    = scratch_arena->alloc((size_t)MAX_SLOTS * 1024ull * 4ull);
+        }
 
         mm_residency_commit(ctx);
         fprintf(stderr, "[engine] Arenas: kv=%.2f/%.2f GiB, scratch=%.2f/%.2f GiB\n",
@@ -557,13 +764,16 @@ public:
         slot_conf_den[slot] = 3.1f;
         slot_cal[slot] = 0.97f;
         dsp_committed[slot] = 0;
+        df2_from[slot] = 0;
+        df2_calib[slot].reset();
+        slot_seed[slot] = splitmix64(++seed_nonce ^ (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t)slot << 32));
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             std::memset((float*)k_conv_st[v].cpu_ptr    + (size_t)slot * 3u * 1024u, 0, 3u * 1024u * 4u);
             std::memset((float*)v_conv_st[v].cpu_ptr    + (size_t)slot * 3u * 1024u, 0, 3u * 1024u * 4u);
             std::memset((float*)attn_conv_st[v].cpu_ptr + (size_t)slot * 3u * H,     0, 3u * H * 4u);
             std::memset((float*)mlp_conv_st[v].cpu_ptr  + (size_t)slot * 3u * H,     0, 3u * H * 4u);
         }
-        std::memset(dsp_f_rnn[slot].cpu_ptr, 0, H * 2u);
+        if (!weights.dflash2.loaded) std::memset(dsp_f_rnn[slot].cpu_ptr, 0, H * 2u);
     }
 
     // GPU-Accelerated Active-Window Slot Copy (copies ONLY active SWA-1024 wrapped ring + global prefix + convs + DSpark KV!)
@@ -577,13 +787,16 @@ public:
         slot_conf_den[dst_slot] = 3.1f;
         slot_cal[dst_slot] = 0.97f;
         dsp_committed[dst_slot] = prefix_len;
+        df2_from[dst_slot] = df2_from[src_slot];
+        df2_calib[dst_slot].reset();
+        slot_seed[dst_slot] = splitmix64(++seed_nonce ^ (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t)dst_slot << 32));
 
         mm_cmd_begin(ctx);
         mm_enc_begin(ctx);
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             uint32_t l = VISIT_ORDER[v];
             bool is_glob = weights.layers[l].is_global;
-            uint32_t ring = is_glob ? MAX_GLOBAL_CTX : SWA_RING;
+            uint32_t ring = is_glob ? max_global_ctx : SWA_RING;
             if (prefix_len > 0u) {
                 if (is_glob) {
                     uint32_t copy_n = std::min(prefix_len, ring);
@@ -622,12 +835,20 @@ public:
             mm_enc_copy_buf(ctx, attn_conv_st[v].buf, attn_conv_st[v].offset + src_slot * h_csz,  attn_conv_st[v].buf, attn_conv_st[v].offset + dst_slot * h_csz,  h_csz);
             mm_enc_copy_buf(ctx, mlp_conv_st[v].buf,  mlp_conv_st[v].offset  + src_slot * h_csz,  mlp_conv_st[v].buf,  mlp_conv_st[v].offset  + dst_slot * h_csz,  h_csz);
         }
-        for (uint32_t dl = 0; dl < DSP_LAYERS; ++dl) {
-            size_t sz = (size_t)HKV * SWA_WIN * HD * 2ull;
-            mm_enc_copy_buf(ctx, dsp_ctx_k[dl].buf, dsp_ctx_k[dl].offset + src_slot * sz, dsp_ctx_k[dl].buf, dsp_ctx_k[dl].offset + dst_slot * sz, sz);
-            mm_enc_copy_buf(ctx, dsp_ctx_v[dl].buf, dsp_ctx_v[dl].offset + src_slot * sz, dsp_ctx_v[dl].buf, dsp_ctx_v[dl].offset + dst_slot * sz, sz);
+        if (weights.dflash2.loaded) {
+            for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                size_t sz = (size_t)DF2_HKV * DF2_RING * DF2_HD * 2ull;
+                mm_enc_copy_buf(ctx, df2_ctx_k[dl].buf, df2_ctx_k[dl].offset + src_slot * sz, df2_ctx_k[dl].buf, df2_ctx_k[dl].offset + dst_slot * sz, sz);
+                mm_enc_copy_buf(ctx, df2_ctx_v[dl].buf, df2_ctx_v[dl].offset + src_slot * sz, df2_ctx_v[dl].buf, df2_ctx_v[dl].offset + dst_slot * sz, sz);
+            }
+        } else {
+            for (uint32_t dl = 0; dl < DSP_LAYERS; ++dl) {
+                size_t sz = (size_t)HKV * SWA_WIN * HD * 2ull;
+                mm_enc_copy_buf(ctx, dsp_ctx_k[dl].buf, dsp_ctx_k[dl].offset + src_slot * sz, dsp_ctx_k[dl].buf, dsp_ctx_k[dl].offset + dst_slot * sz, sz);
+                mm_enc_copy_buf(ctx, dsp_ctx_v[dl].buf, dsp_ctx_v[dl].offset + src_slot * sz, dsp_ctx_v[dl].buf, dsp_ctx_v[dl].offset + dst_slot * sz, sz);
+            }
+            mm_enc_copy_buf(ctx, dsp_f_rnn[src_slot].buf, dsp_f_rnn[src_slot].offset, dsp_f_rnn[dst_slot].buf, dsp_f_rnn[dst_slot].offset, (size_t)H * 2ull);
         }
-        mm_enc_copy_buf(ctx, dsp_f_rnn[src_slot].buf, dsp_f_rnn[src_slot].offset, dsp_f_rnn[dst_slot].buf, dsp_f_rnn[dst_slot].offset, (size_t)H * 2ull);
         mm_enc_end(ctx);
         mm_cmd_submit_and_wait(ctx, nullptr);
     }
@@ -646,13 +867,18 @@ public:
         }
     }
 
-    // Move 37 R3: Bit-exact multi-branch tree conv rollback + unified-memory KV/taps commit (<0.02 ms, zero extra GPU CB!)
-    void commit_tree_branch_state(uint32_t slot, uint32_t p0, uint32_t B, uint32_t br_off, uint32_t accepted, bool need_kv_blit) {
+    // Bit-exact general-parent speculative tree conv commit + unified-memory KV/taps compaction (<0.02 ms, zero extra GPU CB!)
+    // kept_rows[0..n_kept-1] is strictly increasing in topological order with kept_rows[0] == 0.
+    void commit_general_tree_state(uint32_t slot, uint32_t p0, uint32_t B, const uint32_t* kept_rows, uint32_t n_kept) {
         uint32_t idx[3];
-        if (accepted == 0u)      { idx[0] = 1u; idx[1] = 2u; idx[2] = 3u; }
-        else if (accepted == 1u) { idx[0] = 2u; idx[1] = 3u; idx[2] = 3u + br_off; }
-        else if (accepted == 2u) { idx[0] = 3u; idx[1] = 3u + br_off; idx[2] = 3u + br_off + 1u; }
-        else                     { idx[0] = 3u + br_off + accepted - 3u; idx[1] = idx[0] + 1u; idx[2] = idx[0] + 2u; }
+        if (n_kept <= 1u)      { idx[0] = 1u; idx[1] = 2u; idx[2] = 3u + kept_rows[0]; }
+        else if (n_kept == 2u) { idx[0] = 2u; idx[1] = 3u + kept_rows[0]; idx[2] = 3u + kept_rows[1]; }
+        else                   { idx[0] = 3u + kept_rows[n_kept - 3u]; idx[1] = 3u + kept_rows[n_kept - 2u]; idx[2] = 3u + kept_rows[n_kept - 1u]; }
+
+        bool need_compact = false;
+        for (uint32_t i = 1u; i < n_kept; ++i) {
+            if (kept_rows[i] != i) { need_compact = true; break; }
+        }
 
         for (uint32_t v = 0; v < N_VISITS; ++v) {
             float* kc = (float*)k_conv_st[v].cpu_ptr    + (size_t)slot * 3u * 1024u;
@@ -669,17 +895,18 @@ public:
                 std::memcpy(ac + j * H,     xa + (size_t)idx[j] * H,     H * 4u);
                 std::memcpy(mc + j * H,     xm + (size_t)idx[j] * H,     H * 4u);
             }
-            if (need_kv_blit && accepted > 0u) {
+            if (need_compact) {
                 const bool is_glob = weights.layers[VISIT_ORDER[v]].is_global;
-                const uint32_t ring = is_glob ? MAX_GLOBAL_CTX : SWA_RING;
+                const uint32_t ring = is_glob ? max_global_ctx : SWA_RING;
                 const size_t slot_off = (size_t)slot * HKV * ring * HD;
                 uint16_t* kbuf = (uint16_t*)k_cache[v].cpu_ptr + slot_off;
                 uint16_t* vbuf = (uint16_t*)v_cache[v].cpu_ptr + slot_off;
                 for (uint32_t kh = 0; kh < HKV; ++kh) {
                     size_t hoff = (size_t)kh * ring * HD;
-                    for (uint32_t i = 0; i < accepted; ++i) {
-                        uint32_t sp = p0 + br_off + i;
-                        uint32_t dp = p0 + 1u + i;
+                    for (uint32_t i = 1u; i < n_kept; ++i) {
+                        if (kept_rows[i] == i) continue;
+                        uint32_t sp = p0 + kept_rows[i];
+                        uint32_t dp = p0 + i;
                         uint32_t si = is_glob ? sp : (sp % ring);
                         uint32_t di = is_glob ? dp : (dp % ring);
                         std::memcpy(kbuf + hoff + (size_t)di * HD, kbuf + hoff + (size_t)si * HD, HD * 2u);
@@ -688,11 +915,14 @@ public:
                 }
             }
         }
-        if (need_kv_blit && accepted > 0u) {
+        if (need_compact) {
             uint16_t* ct = (uint16_t*)capture_taps.cpu_ptr;
             for (uint32_t ti = 0; ti < DSP_N_TAPS; ++ti) {
                 size_t tbase = (size_t)ti * B * H;
-                std::memmove(ct + tbase + H, ct + tbase + (size_t)br_off * H, (size_t)accepted * H * 2u);
+                for (uint32_t i = 1u; i < n_kept; ++i) {
+                    if (kept_rows[i] == i) continue;
+                    std::memcpy(ct + tbase + (size_t)i * H, ct + tbase + (size_t)kept_rows[i] * H, (size_t)H * 2u);
+                }
             }
         }
     }
@@ -723,9 +953,13 @@ private:
     struct InkConvParams {
         uint32_t L, C, x_stride, x_col_off, flags, state_stride, n_slots, rows_per_slot;
         uint32_t slot_off[4], slot_cnt[4], slot_id[4];
+        uint32_t tree_taps[16];
     };
     struct InkPrepParams { uint32_t rows, in_stride, r_col_off, kv_ring, is_global, log_floor; float log_alpha; uint32_t slot_kv_stride, tree_base_pos; };
-    struct InkAttnParams { uint32_t rows, in_stride, gate_col_off, sink_col_off, kv_ring, window, num_splits, slot_kv_stride, tree_base_pos, tree_br_off[4]; };
+    struct InkAttnParams {
+        uint32_t rows, in_stride, gate_col_off, sink_col_off, kv_ring, window, num_splits, slot_kv_stride, tree_base_pos, tree_enabled;
+        uint32_t tree_anc_lo[16], tree_anc_hi[16];
+    };
     struct InkFlashParams { uint32_t L, start_pos, in_stride, gate_col_off, sink_col_off, kv_ring, window, slot_kv_off; };
     struct InkGemmParams { uint32_t M, N, K, flags; };
     struct InkArgmaxParams { uint32_t M, V; };
@@ -742,6 +976,37 @@ private:
     struct InkMarkovRnnParams { uint32_t step, use_buf_tok, tok_id, _pad; };
     struct InkMarkovLogitsParams { uint32_t V, step, n_groups, _pad; };
     struct InkQ4Params { uint32_t M, N, K, _pad; };
+    struct InkFusedQkvPrepParams {
+        uint32_t rows, in_stride, r_col_off, k_stride, k_col_off, v_stride, v_col_off, kv_ring, flags, log_floor;
+        float log_alpha;
+        uint32_t slot_kv_stride, tree_base_pos, n_slots, rows_per_slot, _pad;
+        uint32_t slot_off[4], slot_cnt[4], slot_id[4];
+        uint32_t tree_taps[16];
+    };
+    struct InkNvfp4Params {
+        uint32_t M, N, K, split1, split2, sk;
+        float s2_0, s2_1, s2_2;
+        uint32_t _pad;
+    };
+    struct InkDf2PackParams { uint32_t count, stride_m, row_off, _pad; };
+    struct InkDf2ConvParams { uint32_t rows, width, block, groups, sk, _pad0, _pad1, _pad2; };
+    struct InkDf2PrepParams {
+        uint32_t rows_per_blk, heads, kv_heads, stride, q_off, k_off, v_off, ring, n_blocks;
+        float eps, theta;
+        uint32_t _pad;
+        uint32_t blk_pos[4], blk_slot[4];
+    };
+    struct InkDf2AttnParams {
+        uint32_t n_blocks, window, ring, _pad;
+        uint32_t blk_anchor[4], blk_from[4], blk_slot[4];
+    };
+    struct InkDf2TopkParams { uint32_t n, chunks, _pad0, _pad1; };
+    struct InkDf2EdgesParams {
+        uint32_t n_blocks, n_drafts, vocab;
+        float softcap, pred_s2, succ_s2;
+        uint32_t _pad0, _pad1;
+        uint32_t anchor_tok[4];
+    };
 
     void encode_bf16_linear(uint64_t x_addr, uint64_t w_addr, uint64_t y_addr, uint32_t M, uint32_t N, uint32_t K, bool allow_sk = true) {
         InkGemmParams gp{M, N, K, 0};
@@ -753,7 +1018,7 @@ private:
         mm_enc_set_argtable(ctx, at);
         if (M == 1u) {
             mm_enc_set_pipeline(ctx, p_gemv_bf16_b1);
-            mm_enc_dispatch_tg(ctx, (N + 7u) >> 3, 1, 1, 128, 1, 1);
+            mm_enc_dispatch_tg(ctx, (N >= 2048u) ? ((N + 15u) >> 4) : ((N + 7u) >> 3), 1, 1, 128, 1, 1);
         } else if (M <= 4u) {
             mm_enc_set_pipeline(ctx, p_gemv_bf16_mb4);
             mm_enc_dispatch_tg(ctx, (N + 7u) >> 3, 1, 1, 128, 1, 1);
@@ -786,7 +1051,7 @@ private:
                 mm_enc_set_pipeline(ctx, p_gemm_bf16_nax_m16_n32);
                 mm_enc_dispatch_tg(ctx, (N + 31u) >> 5, (M + 15u) >> 4, 1, 128, 1, 1);
             }
-        } else if (M <= 64u) {
+        } else if (M <= 32u) {
             mm_enc_set_pipeline(ctx, p_gemm_bf16_nax_m16);
             mm_enc_dispatch_tg(ctx, (N + 63u) >> 6, (M + 15u) >> 4, 1, 128, 1, 1);
         } else {
@@ -806,10 +1071,12 @@ private:
         const bool use_ctrl = (v >= 18u && v < 42u); // Passes 2 & 3 of L6..17
         const bool var_mode = (var_lay != nullptr && var_lay->enabled);
         const bool tree_mode = (!var_mode && tree_lay != nullptr && tree_lay->enabled);
+        const bool par_conv = (!var_mode && !save_xp && n_slots == 1u && rows_per_slot >= 64u);
+        const bool fuse_qkv = ((fuse_mask & 1u) != 0u && !par_conv && M <= 32u);
         auto make_cp = [&](uint32_t C, uint32_t x_stride, uint32_t x_col_off, uint32_t flags) -> InkConvParams {
             InkConvParams cp{var_mode ? M : rows_per_slot, C, x_stride, x_col_off,
                              flags | (var_mode ? 32u : 0u) | (tree_mode ? 64u : 0u), 3u * C, n_slots, rows_per_slot,
-                             {0,0,0,0}, {0,0,0,0}, {0,1,2,3}};
+                             {0,0,0,0}, {0,0,0,0}, {0,1,2,3}, {}};
             if (var_mode) {
                 for (uint32_t i = 0; i < n_slots; ++i) {
                     cp.slot_off[i] = var_lay->off[i];
@@ -817,10 +1084,21 @@ private:
                     cp.slot_id[i]  = var_lay->id[i];
                 }
             } else if (tree_mode) {
-                for (uint32_t i = 0; i < 4u; ++i) cp.slot_off[i] = tree_lay->br_off[i];
+                for (uint32_t i = 0; i < 16u; ++i) cp.tree_taps[i] = tree_lay->conv_taps[i];
             }
             return cp;
         };
+
+        // Drafter tap capture BEFORE loop reset: {5, 23, 41} (after 5, 23, 41 visits -> target_layer_ids [5,23,41,48])!
+        if (capture_dspark) {
+            for (uint32_t ti = 0; ti < 3u; ++ti) {
+                if (DSP_TAPS[ti] == v) {
+                    mm_enc_copy_buf(ctx, h_buf.buf, h_buf.offset,
+                                    capture_taps.buf, capture_taps.offset + (size_t)ti * M * H * 2ull,
+                                    (size_t)M * H * 2ull);
+                }
+            }
+        }
 
         // Loop pass transitions at l == LOOP_START (v = 6, 18, 30)
         if (l == LOOP_START) {
@@ -839,17 +1117,6 @@ private:
                 mm_enc_barrier(ctx);
                 mm_enc_copy_buf(ctx, entry_buf.buf, entry_buf.offset, h_buf.buf, h_buf.offset, (size_t)M * H * 2ull);
                 mm_enc_barrier(ctx);
-            }
-        }
-
-        // DSpark tap capture before visits {5, 23, 41}
-        if (capture_dspark) {
-            for (uint32_t ti = 0; ti < 3u; ++ti) {
-                if (DSP_TAPS[ti] == v) {
-                    mm_enc_copy_buf(ctx, h_buf.buf, h_buf.offset,
-                                    capture_taps.buf, capture_taps.offset + (size_t)ti * M * H * 2ull,
-                                    (size_t)M * H * 2ull);
-                }
             }
         }
         // Layer diagnostic capture
@@ -1027,11 +1294,78 @@ private:
             }
         }
 
-        // 2. QKV/R/Gate/Sink projections + K/V short/dynamic conv (per-visit state [v]!)
-        const bool par_conv = (!var_mode && !save_xp && n_slots == 1u && rows_per_slot >= 64u);
+        // 2 & 3. QKV/R/Gate/Sink projections + Fused K/V short/dynamic conv + QKV prep!
         const uint32_t conv_ty = par_conv ? ((rows_per_slot + 63u) >> 6) : n_slots;
         uint32_t in_stride, r_off, gate_off, sink_off;
         size_t conv_st_off = var_mode ? 0ull : ((size_t)base_slot * 3u * 1024u * 4ull);
+        uint32_t kv_ring = lw.is_global ? max_global_ctx : SWA_RING;
+        uint32_t slot_kv_stride = HKV * kv_ring * HD;
+        if (fuse_qkv) {
+            uint64_t k_raw_addr, v_raw_addr;
+            uint32_t k_stride, k_col_off, v_stride, v_col_off;
+            if (!lw.is_global && !lw.is_looped) {
+                in_stride = 8600u; r_off = 5120u; gate_off = 5504u; sink_off = 8576u;
+                encode_bf16_linear(norm_q.gpu_addr, lw.in_proj.gpu_addr, in_proj_out.gpu_addr, M, 8600u, H);
+                k_raw_addr = in_proj_out.gpu_addr; v_raw_addr = in_proj_out.gpu_addr;
+                k_stride = 8600u; k_col_off = 3072u; v_stride = 8600u; v_col_off = 4096u;
+            } else if (!lw.is_global && lw.is_looped) {
+                in_stride = 6552u; r_off = 3072u; gate_off = 3456u; sink_off = 6528u;
+                uint64_t ka = use_ctrl ? norm_k.gpu_addr : norm_q.gpu_addr;
+                uint64_t va = use_ctrl ? norm_v.gpu_addr : norm_q.gpu_addr;
+                encode_bf16_linear(norm_q.gpu_addr, lw.q_proj.gpu_addr, in_proj_out.gpu_addr, M, 6552u, H, false);
+                encode_bf16_linear(ka, lw.k_proj.gpu_addr, k_proj_out.gpu_addr, M, 1024u, H, false);
+                encode_bf16_linear(va, lw.v_proj.gpu_addr, v_proj_out.gpu_addr, M, 1024u, H, false);
+                k_raw_addr = k_proj_out.gpu_addr; v_raw_addr = v_proj_out.gpu_addr;
+                k_stride = 1024u; k_col_off = 0u; v_stride = 1024u; v_col_off = 0u;
+            } else {
+                in_stride = 6552u; r_off = 3072u; gate_off = 3456u; sink_off = 6528u;
+                encode_bf16_linear(norm_q.gpu_addr, lw.q_proj.gpu_addr, in_proj_out.gpu_addr, M, 6552u, H, false);
+                encode_bf16_linear(norm_k.gpu_addr, lw.k_proj.gpu_addr, k_proj_out.gpu_addr, M, 1056u, H, false);
+                encode_bf16_linear(norm_v.gpu_addr, lw.v_proj.gpu_addr, v_proj_out.gpu_addr, M, 1056u, H, false);
+                k_raw_addr = k_proj_out.gpu_addr; v_raw_addr = v_proj_out.gpu_addr;
+                k_stride = 1056u; k_col_off = 0u; v_stride = 1056u; v_col_off = 0u;
+            }
+            mm_enc_barrier(ctx);
+
+            uint32_t fflags = (lw.is_global ? 1u : 0u) | ((is_prefill && M >= 16u) ? 2u : 0u)
+                            | (tree_mode ? 4u : 0u) | (save_xp ? 16u : 0u) | (var_mode ? 32u : 0u);
+            InkFusedQkvPrepParams fp{M, in_stride, r_off, k_stride, k_col_off, v_stride, v_col_off,
+                                     kv_ring, fflags, 8192u, 0.1f, slot_kv_stride,
+                                     tree_mode ? tree_lay->base_pos : 0u, n_slots, rows_per_slot, 0u,
+                                     {0,0,0,0}, {0,0,0,0}, {0,1,2,3}, {}};
+            if (var_mode) {
+                for (uint32_t i = 0; i < n_slots; ++i) {
+                    fp.slot_off[i] = var_lay->off[i];
+                    fp.slot_cnt[i] = var_lay->cnt[i];
+                    fp.slot_id[i]  = var_lay->id[i];
+                }
+            } else if (tree_mode) {
+                for (uint32_t i = 0; i < 16u; ++i) fp.tree_taps[i] = tree_lay->conv_taps[i];
+            }
+            uint64_t pfp = mm_push_constants(ctx, &fp, sizeof(fp));
+            mm_enc_set_pipeline(ctx, p_kv_sconv_qkv_prep);
+            mm_argtable_set_addr(at, 0, in_proj_out.gpu_addr);
+            mm_argtable_set_addr(at, 1, k_raw_addr);
+            mm_argtable_set_addr(at, 2, v_raw_addr);
+            mm_argtable_set_addr(at, 3, lw.k_sconv.gpu_addr);
+            mm_argtable_set_addr(at, 4, lw.v_sconv.gpu_addr);
+            mm_argtable_set_addr(at, 5, k_conv_st[v].gpu_addr + conv_st_off);
+            mm_argtable_set_addr(at, 6, v_conv_st[v].gpu_addr + conv_st_off);
+            mm_argtable_set_addr(at, 7, xp_k[v].gpu_addr);
+            mm_argtable_set_addr(at, 8, xp_v[v].gpu_addr);
+            mm_argtable_set_addr(at, 9, lw.q_scale.gpu_addr);
+            mm_argtable_set_addr(at, 10, lw.r_scale.gpu_addr);
+            mm_argtable_set_addr(at, 11, row_pos_buf.gpu_addr);
+            mm_argtable_set_addr(at, 12, row_slot_buf.gpu_addr);
+            mm_argtable_set_addr(at, 13, q_buf.gpu_addr);
+            mm_argtable_set_addr(at, 14, r_buf.gpu_addr);
+            mm_argtable_set_addr(at, 15, k_cache[v].gpu_addr);
+            mm_argtable_set_addr(at, 16, v_cache[v].gpu_addr);
+            mm_argtable_set_addr(at, 17, pfp);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, 40, n_slots, 1, 128, 1, 1);
+            mm_enc_barrier(ctx);
+        } else {
         if (!lw.is_global && !lw.is_looped) {
             in_stride = 8600u; r_off = 5120u; gate_off = 5504u; sink_off = 8576u;
             encode_bf16_linear(norm_q.gpu_addr, lw.in_proj.gpu_addr, in_proj_out.gpu_addr, M, 8600u, H);
@@ -1139,8 +1473,6 @@ private:
         }
 
         // 3. Q/K/V/R L2-clip + Unit-RMS V + Global log_tau + Write per-visit KV cache [v]
-        uint32_t kv_ring = lw.is_global ? MAX_GLOBAL_CTX : SWA_RING;
-        uint32_t slot_kv_stride = HKV * kv_ring * HD;
         {
             uint32_t prep_flags = (lw.is_global ? 1u : 0u) | ((is_prefill && M >= 16u) ? 2u : 0u) | (tree_mode ? 4u : 0u);
             InkPrepParams pp{M, in_stride, r_off, kv_ring, prep_flags, 8192u, 0.1f, slot_kv_stride, tree_mode ? tree_lay->base_pos : 0u};
@@ -1161,6 +1493,7 @@ private:
             mm_enc_set_argtable(ctx, at);
             mm_enc_dispatch_tg(ctx, M, 40, 1, 128, 1, 1);
             mm_enc_barrier(ctx);
+        }
         }
 
         // 4. Banded-Sink Attention + fused sigmoid(gate_attn)
@@ -1188,9 +1521,13 @@ private:
                 if (M * 8u * n_splits > 128u) n_splits = std::max<uint32_t>(1u, 128u / (M * 8u));
             }
             InkAttnParams ap{M, in_stride, gate_off, sink_off, kv_ring, lw.is_global ? 0u : SWA_WIN, n_splits, slot_kv_stride,
-                             tree_mode ? tree_lay->base_pos : 0u,
-                             {tree_mode ? tree_lay->br_off[0] : 0u, tree_mode ? tree_lay->br_off[1] : 0u,
-                              tree_mode ? tree_lay->br_off[2] : 0u, tree_mode ? tree_lay->br_off[3] : 0u}};
+                             tree_mode ? tree_lay->base_pos : 0u, tree_mode ? 1u : 0u, {}, {}};
+            if (tree_mode) {
+                for (uint32_t i = 0; i < 16u; ++i) {
+                    ap.tree_anc_lo[i] = tree_lay->anc_lo[i];
+                    ap.tree_anc_hi[i] = tree_lay->anc_hi[i];
+                }
+            }
             uint64_t pa = mm_push_constants(ctx, &ap, sizeof(ap));
             mm_enc_set_pipeline(ctx, p_attn_decode_gqa3);
             mm_argtable_set_addr(at, 0, q_buf.gpu_addr);
@@ -1222,8 +1559,10 @@ private:
             }
         }
 
-        // 5. O_proj [2304, 3072] + attn_sconv (+ residual h if !is_boundary) -> res_buf (F32)
-        if (M >= 9u && M <= 32u) {
+        // 5 & 6. O_proj [2304, 3072] + attn_sconv + MLP AttnRes + RMSNorm / loop_mlp_prep
+        {
+            uint32_t mlp_blocks = blocks_in + (is_boundary ? 1u : 0u);
+            if (M >= 9u && M <= 32u) {
             constexpr uint32_t SK = 2u;
             InkGemmParams skp{M, H, 3072u, SK};
             uint64_t psk = mm_push_constants(ctx, &skp, sizeof(skp));
@@ -1276,7 +1615,6 @@ private:
 
         // 6. MLP AttnRes (+ optional MLP Controller on Passes 2 & 3) + RMSNorm
         {
-            uint32_t mlp_blocks = blocks_in + (is_boundary ? 1u : 0u);
             if (!use_ctrl) {
                 InkARParams arp{M, mlp_blocks, M, 1u, H, 99u, 1u /*partial_is_f32*/, 0u};
                 uint64_t pa = mm_push_constants(ctx, &arp, sizeof(arp));
@@ -1389,6 +1727,7 @@ private:
                 }
             }
         }
+        }
 
         // 7 & 8. Router (128 experts) + MoE Experts (NVFP4 L0..19, MXFP8 L20..23)
         InkMoeParams mp_gu{M, INTER, H, TOP_K};
@@ -1467,7 +1806,7 @@ private:
                 mm_enc_dispatch_tg(ctx, (H + 7u) >> 3, TOP_K, 1, 128, 1, 1);
                 mm_enc_barrier(ctx);
             }
-        } else if (M <= 32u) {
+        } else if (M < moe_nax_min) {
             uint32_t sk_used = 1u;
             uint64_t rtr_src = router_logits.gpu_addr;
             if (M <= 3u) {
@@ -1766,12 +2105,11 @@ public:
             mm_enc_set_argtable(ctx, at);
             mm_enc_dispatch_tg(ctx, M, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx);
-        }
-
-        if (capture_dspark) {
-            mm_enc_copy_buf(ctx, norm_q.buf, norm_q.offset,
-                            capture_taps.buf, capture_taps.offset + 3ull * M * H * 2ull,
-                            (size_t)M * H * 2ull);
+            if (capture_dspark) {
+                mm_enc_copy_buf(ctx, norm_q.buf, norm_q.offset,
+                                capture_taps.buf, capture_taps.offset + 3ull * M * H * 2ull,
+                                (size_t)M * H * 2ull);
+            }
         }
         if (out_diag) {
             mm_enc_copy_buf(ctx, norm_q.buf, norm_q.offset + (size_t)(M - 1u) * H * 2ull,
@@ -1829,6 +2167,492 @@ public:
             }
         }
         return ms;
+    }
+
+    void encode_dflash2_observe(uint32_t slot, uint32_t base_pos, uint32_t stride_m, uint32_t row_off, uint32_t count) {
+        if (count == 0u) return;
+        if (base_pos > dsp_committed[slot]) df2_from[slot] = base_pos;
+        auto enc_nv = [&](uint64_t x_addr, uint64_t w_addr, uint64_t s_addr, uint64_t y_addr,
+                          uint32_t M, uint32_t N, uint32_t K, uint32_t sp1, uint32_t sp2,
+                          float s20, float s21, float s22) {
+            InkNvfp4Params np{M, N, K, sp1, sp2, 0u, s20, s21, s22, 0u};
+            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_bf16_nax);
+            mm_argtable_set_addr(at, 0, x_addr);
+            mm_argtable_set_addr(at, 1, w_addr);
+            mm_argtable_set_addr(at, 2, s_addr);
+            mm_argtable_set_addr(at, 3, y_addr);
+            mm_argtable_set_addr(at, 4, pn);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, (N + 63u) >> 6, (M + 15u) >> 4, 1, 128, 1, 1);
+        };
+        for (uint32_t off = 0u; off < count; off += DF2_OBS_CHUNK) {
+            uint32_t cnt = std::min(DF2_OBS_CHUNK, count - off);
+            {
+                InkDf2PackParams pp{cnt, stride_m, row_off + off, 0u};
+                uint64_t pa = mm_push_constants(ctx, &pp, sizeof(pp));
+                mm_enc_set_pipeline(ctx, p_df2_pack_taps);
+                mm_argtable_set_addr(at, 0, capture_taps.gpu_addr);
+                mm_argtable_set_addr(at, 1, df2_taps_packed.gpu_addr);
+                mm_argtable_set_addr(at, 2, pa);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, cnt, 4, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+            if (cnt <= 32u) {
+                constexpr uint32_t SK = 4u;
+                InkNvfp4Params np{cnt, H, 4u * H, 0xFFFFFFFFu, 0xFFFFFFFFu, SK, weights.dflash2.fc.s2[0], 1.0f, 1.0f, 0u};
+                uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+                mm_enc_set_pipeline(ctx, p_gemm_nvfp4_nax_sk);
+                mm_argtable_set_addr(at, 0, df2_taps_packed.gpu_addr);
+                mm_argtable_set_addr(at, 1, weights.dflash2.fc.w.gpu_addr);
+                mm_argtable_set_addr(at, 2, weights.dflash2.fc.s.gpu_addr);
+                mm_argtable_set_addr(at, 3, sk_partial.gpu_addr);
+                mm_argtable_set_addr(at, 4, pn);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, (H + 31u) >> 5, SK, (cnt + 15u) >> 4, 128, 1, 1);
+                mm_enc_barrier(ctx);
+
+                // Fused Split-K reduce + Qwen3 BF16 RMSNorm (-1 dispatch, -1 barrier!)
+                InkEmbedParams ep{cnt, H | (SK << 16u)};
+                uint64_t pe = mm_push_constants(ctx, &ep, sizeof(ep));
+                mm_enc_set_pipeline(ctx, p_df2_norm16);
+                mm_argtable_set_addr(at, 0, sk_partial.gpu_addr);
+                mm_argtable_set_addr(at, 1, weights.dflash2.hidden_norm.gpu_addr);
+                mm_argtable_set_addr(at, 2, df2_hctx.gpu_addr);
+                mm_argtable_set_addr(at, 3, pe);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, cnt, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            } else {
+                enc_nv(df2_taps_packed.gpu_addr, weights.dflash2.fc.w.gpu_addr, weights.dflash2.fc.s.gpu_addr,
+                       df2_fcx.gpu_addr, cnt, H, 4u * H, 0xFFFFFFFFu, 0xFFFFFFFFu, weights.dflash2.fc.s2[0], 1.0f, 1.0f);
+                mm_enc_barrier(ctx);
+                InkEmbedParams ep{cnt, H};
+                uint64_t pe = mm_push_constants(ctx, &ep, sizeof(ep));
+                mm_enc_set_pipeline(ctx, p_df2_norm16);
+                mm_argtable_set_addr(at, 0, df2_fcx.gpu_addr);
+                mm_argtable_set_addr(at, 1, weights.dflash2.hidden_norm.gpu_addr);
+                mm_argtable_set_addr(at, 2, df2_hctx.gpu_addr);
+                mm_argtable_set_addr(at, 3, pe);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, cnt, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+            if (cnt <= 64u) {
+                // Parallel 5-layer ctx_kv GEMM + 1 barrier + parallel 5-layer prep (cuts 8 barriers!)
+                for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                    const auto& lw = weights.dflash2.layers[dl];
+                    uint64_t kw_addr = lw.qkv.w.gpu_addr + 4096ull * (H / 2ull);
+                    uint64_t ks_addr = lw.qkv.s.gpu_addr + 4096ull * (H / 16ull);
+                    uint64_t dst_addr = df2_kv_tmp.gpu_addr + (uint64_t)dl * cnt * 2048ull * 2ull;
+                    enc_nv(df2_hctx.gpu_addr, kw_addr, ks_addr, dst_addr, cnt, 2048u, H, 1024u, 0xFFFFFFFFu,
+                           lw.qkv.s2[1], lw.qkv.s2[2], 1.0f);
+                }
+                mm_enc_barrier(ctx);
+                for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                    const auto& lw = weights.dflash2.layers[dl];
+                    uint64_t src_addr = df2_kv_tmp.gpu_addr + (uint64_t)dl * cnt * 2048ull * 2ull;
+                    InkDf2PrepParams pp{cnt, 0u, DF2_HKV, 2048u, 0u, 0u, 1024u, DF2_RING, 1u, DF2_EPS, DF2_THETA, 0u,
+                                        {base_pos + off, 0, 0, 0}, {slot, 0, 0, 0}};
+                    uint64_t pa = mm_push_constants(ctx, &pp, sizeof(pp));
+                    mm_enc_set_pipeline(ctx, p_df2_prep_batch);
+                    mm_argtable_set_addr(at, 0, src_addr);
+                    mm_argtable_set_addr(at, 1, lw.q_norm.gpu_addr);
+                    mm_argtable_set_addr(at, 2, lw.k_norm.gpu_addr);
+                    mm_argtable_set_addr(at, 3, df2_q.gpu_addr);
+                    mm_argtable_set_addr(at, 4, df2_ctx_k[dl].gpu_addr);
+                    mm_argtable_set_addr(at, 5, df2_ctx_v[dl].gpu_addr);
+                    mm_argtable_set_addr(at, 6, pa);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, DF2_HKV, cnt, 1, 32, 1, 1);
+                }
+                mm_enc_barrier(ctx);
+            } else {
+                for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                    const auto& lw = weights.dflash2.layers[dl];
+                    uint64_t kw_addr = lw.qkv.w.gpu_addr + 4096ull * (H / 2ull);
+                    uint64_t ks_addr = lw.qkv.s.gpu_addr + 4096ull * (H / 16ull);
+                    enc_nv(df2_hctx.gpu_addr, kw_addr, ks_addr, df2_kv_tmp.gpu_addr, cnt, 2048u, H, 1024u, 0xFFFFFFFFu,
+                           lw.qkv.s2[1], lw.qkv.s2[2], 1.0f);
+                    mm_enc_barrier(ctx);
+
+                    InkDf2PrepParams pp{cnt, 0u, DF2_HKV, 2048u, 0u, 0u, 1024u, DF2_RING, 1u, DF2_EPS, DF2_THETA, 0u,
+                                        {base_pos + off, 0, 0, 0}, {slot, 0, 0, 0}};
+                    uint64_t pa = mm_push_constants(ctx, &pp, sizeof(pp));
+                    mm_enc_set_pipeline(ctx, p_df2_prep_batch);
+                    mm_argtable_set_addr(at, 0, df2_kv_tmp.gpu_addr);
+                    mm_argtable_set_addr(at, 1, lw.q_norm.gpu_addr);
+                    mm_argtable_set_addr(at, 2, lw.k_norm.gpu_addr);
+                    mm_argtable_set_addr(at, 3, df2_q.gpu_addr);
+                    mm_argtable_set_addr(at, 4, df2_ctx_k[dl].gpu_addr);
+                    mm_argtable_set_addr(at, 5, df2_ctx_v[dl].gpu_addr);
+                    mm_argtable_set_addr(at, 6, pa);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, DF2_HKV, cnt, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx);
+                }
+            }
+        }
+        dsp_committed[slot] = base_pos + count;
+    }
+
+    // Unified Single-CB Batched Native NVFP4 DFlash2 GPU Forward + Selector Lattice
+    double dflash2_run_gpu(const uint32_t* active_slots, const uint32_t* anchor_toks,
+                           const uint32_t* anchor_pos, uint32_t n_active, uint32_t n_drafts) {
+        auto t0 = std::chrono::steady_clock::now();
+        uint32_t M_df2 = n_active * DF2_BLOCK;
+        uint32_t m_tiles = (M_df2 + 15u) >> 4;
+        uint32_t* ids_h = (uint32_t*)df2_ids.cpu_ptr;
+        for (uint32_t s = 0; s < n_active; ++s) {
+            ids_h[s * DF2_BLOCK] = anchor_toks[s];
+            for (uint32_t j = 1u; j < DF2_BLOCK; ++j) ids_h[s * DF2_BLOCK + j] = DF2_MASK_TOK;
+        }
+
+        mm_cmd_begin(ctx);
+        mm_enc_begin(ctx);
+
+        // Pipelined deferred observe inside the SAME command buffer!
+        for (uint32_t ps = 0; ps < MAX_SLOTS; ++ps) {
+            if (!pending_obs_list[ps].valid) continue;
+            PendingObs po = pending_obs_list[ps];
+            pending_obs_list[ps].valid = false;
+            encode_dflash2_observe(po.slot, po.base_pos, po.stride_m, po.row_off, po.count);
+        }
+
+        // 1. Fused Target Embed + embed_norm -> df2_R (F32) + Layer-0 input_layernorm -> df2_x (BF16)
+        {
+            InkEmbedParams ep{M_df2, H};
+            uint64_t pe = mm_push_constants(ctx, &ep, sizeof(ep));
+            mm_enc_set_pipeline(ctx, p_df2_embed_norm);
+            mm_argtable_set_addr(at, 0, df2_ids.gpu_addr);
+            mm_argtable_set_addr(at, 1, weights.embed.gpu_addr);
+            mm_argtable_set_addr(at, 2, weights.embed_norm.gpu_addr);
+            mm_argtable_set_addr(at, 3, weights.dflash2.layers[0].input_layernorm.gpu_addr);
+            mm_argtable_set_addr(at, 4, df2_R.gpu_addr);
+            mm_argtable_set_addr(at, 5, df2_x.gpu_addr);
+            mm_argtable_set_addr(at, 6, pe);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, M_df2, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx);
+        }
+
+        InkDf2PrepParams pp_blk{DF2_BLOCK, DF2_HQ, DF2_HKV, 6144u, 0u, 4096u, 5120u, DF2_RING, n_active,
+                                DF2_EPS, DF2_THETA, 0u, {0,0,0,0}, {0,0,0,0}};
+        InkDf2AttnParams ap_blk{n_active, DF2_WIN, DF2_RING, 0u, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
+        for (uint32_t s = 0; s < n_active; ++s) {
+            pp_blk.blk_pos[s]    = anchor_pos[s];
+            pp_blk.blk_slot[s]   = active_slots[s];
+            ap_blk.blk_anchor[s] = anchor_pos[s];
+            ap_blk.blk_from[s]   = df2_from[active_slots[s]];
+            ap_blk.blk_slot[s]   = active_slots[s];
+        }
+        uint64_t p_prep = mm_push_constants(ctx, &pp_blk, sizeof(pp_blk));
+        uint64_t p_attn = mm_push_constants(ctx, &ap_blk, sizeof(ap_blk));
+
+        auto enc_nv_m16 = [&](uint64_t x_addr, const NVFP4Mat& mat, uint64_t y_addr, uint32_t M, uint32_t N, uint32_t K) {
+            InkNvfp4Params np{M, N, K, mat.split1, mat.split2, 0u, mat.s2[0], mat.s2[1], mat.s2[2], 0u};
+            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_bf16_nax);
+            mm_argtable_set_addr(at, 0, x_addr);
+            mm_argtable_set_addr(at, 1, mat.w.gpu_addr);
+            mm_argtable_set_addr(at, 2, mat.s.gpu_addr);
+            mm_argtable_set_addr(at, 3, y_addr);
+            mm_argtable_set_addr(at, 4, pn);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, (N + 63u) >> 6, (M + 15u) >> 4, 1, 128, 1, 1);
+        };
+        auto enc_nv_sk = [&](uint64_t x_addr, const NVFP4Mat& mat, uint64_t y_part, uint32_t M, uint32_t N, uint32_t K, uint32_t sk) {
+            InkNvfp4Params np{M, N, K, mat.split1, mat.split2, sk, mat.s2[0], mat.s2[1], mat.s2[2], 0u};
+            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_nax_sk);
+            mm_argtable_set_addr(at, 0, x_addr);
+            mm_argtable_set_addr(at, 1, mat.w.gpu_addr);
+            mm_argtable_set_addr(at, 2, mat.s.gpu_addr);
+            mm_argtable_set_addr(at, 3, y_part);
+            mm_argtable_set_addr(at, 4, pn);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, (N + 31u) >> 5, sk, (M + 15u) >> 4, 128, 1, 1);
+        };
+
+        // 2. 5 Native NVFP4 Dynamic-Conv Bidirectional Transformer Layers!
+        for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+            const auto& lw = weights.dflash2.layers[dl];
+
+            // Attention conv prepare: D = x @ attn_conv_proj^T [576, 2304] -> conv0 -> xc
+            encode_bf16_linear(df2_x.gpu_addr, lw.attn_conv_proj.gpu_addr, df2_dyn.gpu_addr, M_df2, 576u, H, false);
+            mm_enc_barrier(ctx);
+            {
+                InkDf2ConvParams cp{M_df2, H, DF2_BLOCK, DF2_CONV_G, 0u, 0u, 0u, 0u};
+                uint64_t pc = mm_push_constants(ctx, &cp, sizeof(cp));
+                mm_enc_set_pipeline(ctx, p_df2_conv0);
+                mm_argtable_set_addr(at, 0, df2_x.gpu_addr);
+                mm_argtable_set_addr(at, 1, df2_dyn.gpu_addr);
+                mm_argtable_set_addr(at, 2, lw.attn_conv_base.gpu_addr);
+                mm_argtable_set_addr(at, 3, df2_xc.gpu_addr);
+                mm_argtable_set_addr(at, 4, pc);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, (H + 255u) / 256u, M_df2, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+
+            // Stacked QKV [6144, 2304] NVFP4 -> Q/K RMSNorm+RoPE + KV ring scatter -> Block-Shared Attn
+            enc_nv_m16(df2_xc.gpu_addr, lw.qkv, df2_qkv.gpu_addr, M_df2, 6144u, H);
+            mm_enc_barrier(ctx);
+
+            mm_enc_set_pipeline(ctx, p_df2_prep_batch);
+            mm_argtable_set_addr(at, 0, df2_qkv.gpu_addr);
+            mm_argtable_set_addr(at, 1, lw.q_norm.gpu_addr);
+            mm_argtable_set_addr(at, 2, lw.k_norm.gpu_addr);
+            mm_argtable_set_addr(at, 3, df2_q.gpu_addr);
+            mm_argtable_set_addr(at, 4, df2_ctx_k[dl].gpu_addr);
+            mm_argtable_set_addr(at, 5, df2_ctx_v[dl].gpu_addr);
+            mm_argtable_set_addr(at, 6, p_prep);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, DF2_HQ + DF2_HKV, DF2_BLOCK, n_active, 32, 1, 1);
+            mm_enc_barrier(ctx);
+
+            mm_enc_set_pipeline(ctx, p_df2_attn_batch);
+            mm_argtable_set_addr(at, 0, df2_q.gpu_addr);
+            mm_argtable_set_addr(at, 1, df2_ctx_k[dl].gpu_addr);
+            mm_argtable_set_addr(at, 2, df2_ctx_v[dl].gpu_addr);
+            mm_argtable_set_addr(at, 3, df2_attn_out.gpu_addr);
+            mm_argtable_set_addr(at, 4, p_attn);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, n_active * DF2_HQ, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx);
+
+            // O_proj [2304, 4096] SK=2 -> Fused SK-reduce + conv(side=1) + res_add + post_attention_layernorm!
+            constexpr uint32_t SK_O = 2u;
+            enc_nv_sk(df2_attn_out.gpu_addr, lw.o_proj, sk_partial.gpu_addr, M_df2, H, 4096u, SK_O);
+            mm_enc_barrier(ctx);
+            {
+                InkDf2ConvParams cp{M_df2, H, DF2_BLOCK, DF2_CONV_G, SK_O, 0u, 0u, 0u};
+                uint64_t pc = mm_push_constants(ctx, &cp, sizeof(cp));
+                mm_enc_set_pipeline(ctx, p_df2_conv1_norm);
+                mm_argtable_set_addr(at, 0, sk_partial.gpu_addr);
+                mm_argtable_set_addr(at, 1, df2_dyn.gpu_addr);
+                mm_argtable_set_addr(at, 2, lw.attn_conv_base.gpu_addr);
+                mm_argtable_set_addr(at, 3, df2_R.gpu_addr);
+                mm_argtable_set_addr(at, 4, lw.post_attention_layernorm.gpu_addr);
+                mm_argtable_set_addr(at, 5, df2_x.gpu_addr);
+                mm_argtable_set_addr(at, 6, pc);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, M_df2, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+
+            // MLP conv prepare: D = x @ mlp_conv_proj^T [576, 2304] -> conv0 -> xc
+            encode_bf16_linear(df2_x.gpu_addr, lw.mlp_conv_proj.gpu_addr, df2_dyn.gpu_addr, M_df2, 576u, H, false);
+            mm_enc_barrier(ctx);
+            {
+                InkDf2ConvParams cp{M_df2, H, DF2_BLOCK, DF2_CONV_G, 0u, 0u, 0u, 0u};
+                uint64_t pc = mm_push_constants(ctx, &cp, sizeof(cp));
+                mm_enc_set_pipeline(ctx, p_df2_conv0);
+                mm_argtable_set_addr(at, 0, df2_x.gpu_addr);
+                mm_argtable_set_addr(at, 1, df2_dyn.gpu_addr);
+                mm_argtable_set_addr(at, 2, lw.mlp_conv_base.gpu_addr);
+                mm_argtable_set_addr(at, 3, df2_xc.gpu_addr);
+                mm_argtable_set_addr(at, 4, pc);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, (H + 255u) / 256u, M_df2, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+
+            // Stacked Gate|Up [13824, 2304] NVFP4 -> SiLU -> Down_proj [2304, 6912] SK=4 -> Fused conv1+res+next_norm!
+            enc_nv_m16(df2_xc.gpu_addr, lw.gu, df2_gu.gpu_addr, M_df2, 2u * DF2_INTER, H);
+            mm_enc_barrier(ctx);
+            {
+                uint32_t cnt = M_df2 * DF2_INTER;
+                InkElemParams ep{cnt, DF2_INTER};
+                uint64_t pe = mm_push_constants(ctx, &ep, sizeof(ep));
+                mm_enc_set_pipeline(ctx, p_df2_silu);
+                mm_argtable_set_addr(at, 0, df2_gu.gpu_addr);
+                mm_argtable_set_addr(at, 1, df2_act.gpu_addr);
+                mm_argtable_set_addr(at, 2, pe);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, (cnt + 255u) >> 8, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+
+            constexpr uint32_t SK_D = 4u;
+            enc_nv_sk(df2_act.gpu_addr, lw.down_proj, sk_partial.gpu_addr, M_df2, H, DF2_INTER, SK_D);
+            mm_enc_barrier(ctx);
+            {
+                uint64_t next_norm_addr = (dl + 1u < DF2_LAYERS)
+                    ? weights.dflash2.layers[dl + 1u].input_layernorm.gpu_addr
+                    : weights.dflash2.norm.gpu_addr;
+                InkDf2ConvParams cp{M_df2, H, DF2_BLOCK, DF2_CONV_G, SK_D, 0u, 0u, 0u};
+                uint64_t pc = mm_push_constants(ctx, &cp, sizeof(cp));
+                mm_enc_set_pipeline(ctx, p_df2_conv1_norm);
+                mm_argtable_set_addr(at, 0, sk_partial.gpu_addr);
+                mm_argtable_set_addr(at, 1, df2_dyn.gpu_addr);
+                mm_argtable_set_addr(at, 2, lw.mlp_conv_base.gpu_addr);
+                mm_argtable_set_addr(at, 3, df2_R.gpu_addr);
+                mm_argtable_set_addr(at, 4, next_norm_addr);
+                mm_argtable_set_addr(at, 5, df2_x.gpu_addr);
+                mm_argtable_set_addr(at, 6, pc);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, M_df2, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx);
+            }
+        }
+
+        // 3. Compact draft rows (1..n_drafts per active block) -> parallel 32K Shortlist Head + Selector HidProj!
+        uint32_t head_rows = n_active * n_drafts;
+        uint64_t head_in_addr = (n_active == 1u) ? (df2_x.gpu_addr + (uint64_t)H * 2ull) : df2_head_in.gpu_addr;
+        if (n_active > 1u) {
+            for (uint32_t s = 0; s < n_active; ++s) {
+                mm_enc_copy_buf(ctx, df2_x.buf, df2_x.offset + ((size_t)s * DF2_BLOCK + 1ull) * H * 2ull,
+                                df2_head_in.buf, df2_head_in.offset + (size_t)s * n_drafts * H * 2ull,
+                                (size_t)n_drafts * H * 2ull);
+            }
+            mm_enc_barrier(ctx);
+        }
+
+        if (use_df2_bf16_head || !use_q4_draft_head) {
+            InkGemmParams gp{head_rows, DF2_SHORTLIST, H, 0u};
+            uint64_t pg = mm_push_constants(ctx, &gp, sizeof(gp));
+            mm_enc_set_pipeline(ctx, p_unembed_nax);
+            mm_argtable_set_addr(at, 0, head_in_addr);
+            mm_argtable_set_addr(at, 1, weights.dflash2.shortlist_bf16.gpu_addr);
+            mm_argtable_set_addr(at, 2, df2_short_logits.gpu_addr);
+            mm_argtable_set_addr(at, 3, pg);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, (DF2_SHORTLIST + 63u) >> 6, (head_rows + 15u) >> 4, 1, 128, 1, 1);
+        } else {
+            InkQ4Params qp{head_rows, DF2_SHORTLIST, H, 0u};
+            uint64_t pq = mm_push_constants(ctx, &qp, sizeof(qp));
+            mm_enc_set_pipeline(ctx, p_gemm_q4_nax);
+            mm_argtable_set_addr(at, 0, head_in_addr);
+            mm_argtable_set_addr(at, 1, weights.dflash2.q4_shortlist.w.gpu_addr);
+            mm_argtable_set_addr(at, 2, weights.dflash2.q4_shortlist.s.gpu_addr);
+            mm_argtable_set_addr(at, 3, weights.dflash2.q4_shortlist.b.gpu_addr);
+            mm_argtable_set_addr(at, 4, df2_short_logits.gpu_addr);
+            mm_argtable_set_addr(at, 5, pq);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, (DF2_SHORTLIST + 63u) >> 6, (head_rows + 15u) >> 4, 1, 128, 1, 1);
+        }
+        // Selector hidden projection runs in parallel with 32K head (same input, disjoint output!)
+        enc_nv_m16(head_in_addr, weights.dflash2.hid_proj, df2_sel_h.gpu_addr, head_rows, DF2_RANK, H);
+        mm_enc_barrier(ctx);
+
+        // 4. Sharded Top-16 over 32,768 shortlist logits -> exact real vocab IDs (df2_uv, df2_ui)
+        {
+            InkDf2TopkParams tp{DF2_SHORTLIST, 16u, 0u, 0u};
+            uint64_t pt = mm_push_constants(ctx, &tp, sizeof(tp));
+            mm_enc_set_pipeline(ctx, p_df2_topk16_p1);
+            mm_argtable_set_addr(at, 0, df2_short_logits.gpu_addr);
+            mm_argtable_set_addr(at, 1, weights.dflash2.shortlist_ids.gpu_addr);
+            mm_argtable_set_addr(at, 2, df2_topk_tmp_v.gpu_addr);
+            mm_argtable_set_addr(at, 3, df2_topk_tmp_i.gpu_addr);
+            mm_argtable_set_addr(at, 4, pt);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, 16, head_rows, 1, 256, 1, 1);
+            mm_enc_barrier(ctx);
+
+            mm_enc_set_pipeline(ctx, p_df2_topk16_p2);
+            mm_argtable_set_addr(at, 0, df2_topk_tmp_v.gpu_addr);
+            mm_argtable_set_addr(at, 1, df2_topk_tmp_i.gpu_addr);
+            mm_argtable_set_addr(at, 2, df2_uv.gpu_addr);
+            mm_argtable_set_addr(at, 3, df2_ui.gpu_addr);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, 1, head_rows, 1, 256, 1, 1);
+            mm_enc_barrier(ctx);
+        }
+
+        // 5. Native NVFP4 Rank-256 Selector Transition Lattice [n_active, 7, 16, 16]!
+        {
+            InkDf2EdgesParams ep{n_active, n_drafts, VOCAB, DF2_SOFTCAP,
+                                 weights.dflash2.pred_cb.s2[0], weights.dflash2.succ_cb.s2[0],
+                                 0u, 0u, {0, 0, 0, 0}};
+            for (uint32_t s = 0; s < n_active; ++s) ep.anchor_tok[s] = anchor_toks[s];
+            uint64_t pe = mm_push_constants(ctx, &ep, sizeof(ep));
+            mm_enc_set_pipeline(ctx, p_df2_edges_nvfp4);
+            mm_argtable_set_addr(at, 0, df2_uv.gpu_addr);
+            mm_argtable_set_addr(at, 1, df2_ui.gpu_addr);
+            mm_argtable_set_addr(at, 2, df2_sel_h.gpu_addr);
+            mm_argtable_set_addr(at, 3, weights.dflash2.pred_cb.w.gpu_addr);
+            mm_argtable_set_addr(at, 4, weights.dflash2.pred_cb.s.gpu_addr);
+            mm_argtable_set_addr(at, 5, weights.dflash2.succ_cb.w.gpu_addr);
+            mm_argtable_set_addr(at, 6, weights.dflash2.succ_cb.s.gpu_addr);
+            mm_argtable_set_addr(at, 7, df2_edge_probs.gpu_addr);
+            mm_argtable_set_addr(at, 8, df2_edge_logits.gpu_addr);
+            mm_argtable_set_addr(at, 9, pe);
+            mm_enc_set_argtable(ctx, at);
+            mm_enc_dispatch_tg(ctx, 16, n_drafts, n_active, 32, 1, 1);
+        }
+
+        mm_enc_end(ctx);
+        mm_cmd_submit_and_wait(ctx, nullptr);
+
+        double prop_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        stats.dspark_prop_ms += prop_ms;
+        return prop_ms;
+    }
+
+    // Legacy host path extractor wrapper (used by profile_breakdown)
+    double dflash2_propose_batch(const uint32_t* active_slots, const uint32_t* anchor_toks,
+                                 const uint32_t* anchor_pos, uint32_t n_active, uint32_t n_drafts,
+                                 uint32_t out_drafts[MAX_SLOTS][8], float out_confs[MAX_SLOTS][8],
+                                 uint32_t tree_br = 1u) {
+        double prop_ms = dflash2_run_gpu(active_slots, anchor_toks, anchor_pos, n_active, n_drafts);
+        const uint32_t* ui = (const uint32_t*)df2_ui.cpu_ptr;
+        const float* probs = (const float*)df2_edge_probs.cpu_ptr;
+        auto p_at = [&](uint32_t blk, uint32_t e, uint32_t prev_idx, uint32_t c) -> float {
+            return probs[(((size_t)blk * 7u + e) * 16u + prev_idx) * 16u + c];
+        };
+
+        if (n_active == 1u && tree_br >= 2u) {
+            uint32_t order[16];
+            for (uint32_t c = 0; c < 16u; ++c) order[c] = c;
+            std::sort(order, order + 16u, [&](uint32_t a, uint32_t b) {
+                return p_at(0u, 0u, 0u, a) > p_at(0u, 0u, 0u, b);
+            });
+            uint32_t n_picked = 0u;
+            for (uint32_t oi = 0u; oi < 16u && n_picked < tree_br; ++oi) {
+                uint32_t c0 = order[oi];
+                uint32_t tok0 = ui[c0];
+                if (tok0 >= VOCAB) continue;
+                bool dup = false;
+                for (uint32_t pb = 0u; pb < n_picked; ++pb) if (out_drafts[pb][0] == tok0) dup = true;
+                if (dup) continue;
+                out_drafts[n_picked][0] = tok0;
+                out_confs[n_picked][0]  = p_at(0u, 0u, 0u, c0);
+                uint32_t prev_c = c0;
+                for (uint32_t e = 1u; e < n_drafts; ++e) {
+                    uint32_t best_c = 0u;
+                    float best_p = -1.0f;
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        uint32_t tok = ui[e * 16u + c];
+                        float pr = p_at(0u, e, prev_c, c);
+                        if (tok < VOCAB && pr > best_p) { best_p = pr; best_c = c; }
+                    }
+                    out_drafts[n_picked][e] = ui[e * 16u + best_c];
+                    out_confs[n_picked][e]  = std::max(best_p, 0.0f);
+                    prev_c = best_c;
+                }
+                n_picked++;
+            }
+        } else {
+            for (uint32_t s = 0; s < n_active; ++s) {
+                uint32_t prev_c = 0u;
+                for (uint32_t e = 0u; e < n_drafts; ++e) {
+                    uint32_t best_c = 0u;
+                    float best_p = -1.0f;
+                    uint32_t row_u = (s * n_drafts + e) * 16u;
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        uint32_t tok = ui[row_u + c];
+                        float pr = p_at(s, e, prev_c, c);
+                        if (tok < VOCAB && pr > best_p) { best_p = pr; best_c = c; }
+                    }
+                    out_drafts[s][e] = ui[row_u + best_c];
+                    out_confs[s][e]  = std::max(best_p, 0.0f);
+                    prev_c = best_c;
+                }
+            }
+        }
+        return prop_ms;
     }
 
     void encode_dspark_observe(uint32_t slot, uint32_t base_pos, uint32_t stride_m, uint32_t row_off, uint32_t count) {
@@ -1905,7 +2729,8 @@ public:
             if (!pending_obs_list[s].valid) continue;
             PendingObs po = pending_obs_list[s];
             pending_obs_list[s].valid = false;
-            encode_dspark_observe(po.slot, po.base_pos, po.stride_m, po.row_off, po.count);
+            if (weights.dflash2.loaded) encode_dflash2_observe(po.slot, po.base_pos, po.stride_m, po.row_off, po.count);
+            else                        encode_dspark_observe(po.slot, po.base_pos, po.stride_m, po.row_off, po.count);
             mm_enc_barrier(ctx);
         }
         mm_enc_end(ctx);
@@ -1914,11 +2739,12 @@ public:
     }
 
     void dspark_observe(uint32_t slot, uint32_t base_pos, uint32_t stride_m, uint32_t row_off, uint32_t count) {
-        if (!weights.dspark.loaded || count == 0u) return;
+        if (!has_drafter() || count == 0u) return;
         auto t0 = std::chrono::steady_clock::now();
         mm_cmd_begin(ctx);
         mm_enc_begin(ctx);
-        encode_dspark_observe(slot, base_pos, stride_m, row_off, count);
+        if (weights.dflash2.loaded) encode_dflash2_observe(slot, base_pos, stride_m, row_off, count);
+        else                        encode_dspark_observe(slot, base_pos, stride_m, row_off, count);
         mm_enc_end(ctx);
         mm_cmd_submit_and_wait(ctx, nullptr);
         stats.dspark_obs_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2072,7 +2898,7 @@ public:
                 mm_argtable_set_addr(at, 5, dsp_attn_out.gpu_addr);
                 mm_argtable_set_addr(at, 6, pa);
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, M_dsp * 8u, 1, 1, 96, 1, 1);
+                mm_enc_dispatch_tg(ctx, n_active * 24u, 1, 1, 256, 1, 1);
                 mm_enc_barrier(ctx);
             }
 
@@ -2262,7 +3088,7 @@ public:
                 mm_argtable_set_addr(at, 7, dsp_latent.gpu_addr);
                 mm_argtable_set_addr(at, 8, pr);
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, 1, 1, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx, 64, 1, 1, 128, 1, 1);
                 mm_enc_barrier(ctx);
 
                 InkMarkovLogitsParams lp{VOCAB, 0u, n_groups, 0u};
@@ -2317,7 +3143,7 @@ public:
                 mm_argtable_set_addr(at, 7, dsp_latent.gpu_addr);
                 mm_argtable_set_addr(at, 8, pr);
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, tree_br, 1, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx, 64, tree_br, 1, 128, 1, 1);
                 mm_enc_barrier(ctx);
 
                 InkMarkovLogitsParams lp{VOCAB, step, n_groups, packed_pad};
@@ -2368,7 +3194,7 @@ public:
                 mm_argtable_set_addr(at, 7, dsp_latent.gpu_addr);
                 mm_argtable_set_addr(at, 8, pr);
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, 1, 1, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx, 64, 1, 1, 128, 1, 1);
                 mm_enc_barrier(ctx);
 
                 InkMarkovLogitsParams lp{VOCAB, step, n_groups, 0u};
@@ -2422,7 +3248,7 @@ public:
                 mm_argtable_set_addr(at, 7, dsp_latent.gpu_addr);
                 mm_argtable_set_addr(at, 8, pr);
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, n_active, 1, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx, 64, n_active, 1, 128, 1, 1);
                 mm_enc_barrier(ctx);
 
                 InkMarkovLogitsParams lp{VOCAB, step, n_groups, packed_pad};
@@ -2482,7 +3308,7 @@ public:
                 mm_argtable_set_addr(at, 7, dsp_latent.gpu_addr);
                 mm_argtable_set_addr(at, 8, pr);
                 mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, 1, 1, 1, 256, 1, 1);
+                mm_enc_dispatch_tg(ctx, 64, 1, 1, 128, 1, 1);
                 mm_enc_barrier(ctx);
 
                 InkMarkovLogitsParams lp{VOCAB, step, n_groups, 0u};
@@ -2657,6 +3483,52 @@ public:
         return -1;
     }
 
+    // 100% Lossless Exact Nucleus Keyed Gumbel-Max Sampler!
+    // By the Gumbel-Max Theorem: argmax_{v in nucleus} ((logit_v - mx)/T + G_v) has the EXACT top-k/top-p categorical distribution!
+    // Sharing G_v = gumbel_noise(gumbel_pos_key(seed, pos), v) with DFlash2 couples draft & target for high T>0 acceptance with zero bias.
+    uint32_t sample_row_gumbel(uint32_t row_idx, uint32_t pos, float temperature, float top_p, int top_k, uint64_t seed) const {
+        if (temperature <= 0.0f) {
+            return ((const uint32_t*)argmax_buf.cpu_ptr)[row_idx];
+        }
+        const float* lg = (const float*)logits_buf.cpu_ptr + (size_t)row_idx * VOCAB;
+        float inv_t = 1.0f / temperature;
+        float mx = -1e30f;
+        for (uint32_t i = 0; i < VOCAB; ++i) mx = std::max(mx, lg[i]);
+        std::vector<std::pair<float, uint32_t>> cand;
+        cand.reserve(256);
+        float thresh = mx - 18.0f * temperature;
+        for (uint32_t i = 0; i < VOCAB; ++i) {
+            if (lg[i] >= thresh) cand.push_back({lg[i], i});
+        }
+        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        if (top_k > 0 && (int)cand.size() > top_k) cand.resize((size_t)top_k);
+        if (top_p > 0.0f && top_p < 1.0f && cand.size() > 1u) {
+            double sum = 0.0;
+            std::vector<double> probs(cand.size());
+            for (size_t k = 0; k < cand.size(); ++k) {
+                probs[k] = std::exp((double)(cand[k].first - mx) * inv_t);
+                sum += probs[k];
+            }
+            double inv_s = 1.0 / sum;
+            double cum = 0.0;
+            size_t cut = cand.size();
+            for (size_t k = 0; k < cand.size(); ++k) {
+                cum += probs[k] * inv_s;
+                if (cum >= top_p) { cut = k + 1u; break; }
+            }
+            cand.resize(cut);
+        }
+        if (cand.size() == 1u) return cand[0].second;
+        uint64_t pkey = gumbel_pos_key(seed, pos);
+        uint32_t best_tok = cand[0].second;
+        float best_sc = -1e30f;
+        for (const auto& kv : cand) {
+            float sc = (kv.first - mx) * inv_t + gumbel_noise(pkey, kv.second);
+            if (sc > best_sc) { best_sc = sc; best_tok = kv.second; }
+        }
+        return best_tok;
+    }
+
     uint32_t sample_row(uint32_t row_idx, float temperature, float top_p, int top_k,
                         float* out_prob_of_tok = nullptr, uint32_t query_tok = 0) {
         if (temperature <= 0.0f) {
@@ -2769,7 +3641,8 @@ public:
         if (n_tokens == 0u) return 0u;
         flush_pending_observe();
         uint32_t start = slot_pos[slot];
-        uint32_t dsp_start_idx = (n_tokens > SWA_WIN) ? (n_tokens - SWA_WIN) : 0u;
+        uint32_t obs_win = weights.dflash2.loaded ? DF2_WIN : SWA_WIN;
+        uint32_t dsp_start_idx = (n_tokens > obs_win) ? (n_tokens - obs_win) : 0u;
 
         bool skip_unembed = (top_k == -2);
         std::vector<uint32_t> pos_v(MAX_M), sl_v(MAX_M, slot);
@@ -2781,7 +3654,7 @@ public:
             uint32_t c_start = start + off;
             for (uint32_t i = 0; i < cnt; ++i) pos_v[i] = c_start + i;
             bool is_last = (off + cnt == n_tokens);
-            bool need_cap = observe_dspark && weights.dspark.loaded && (off + cnt > dsp_start_idx);
+            bool need_cap = observe_dspark && has_drafter() && (off + cnt > dsp_start_idx);
             forward_batch(tokens + off, pos_v.data(), sl_v.data(), cnt, 1u, cnt, slot,
                           cnt >= 16u, c_start, false, need_cap, (is_last && !skip_unembed) ? 1u : 0u,
                           is_last ? out_diag : nullptr);
@@ -2796,7 +3669,10 @@ public:
                 }
             }
         }
-        return skip_unembed ? 0u : sample_row(0, temperature, top_p, top_k);
+        if (skip_unembed) return 0u;
+        return (weights.dflash2.loaded && temperature > 0.0f)
+            ? sample_row_gumbel(0, start + n_tokens - 1u, temperature, top_p, top_k, slot_seed[slot])
+            : sample_row(0, temperature, top_p, top_k);
     }
 
     uint32_t decode_step_ar(uint32_t slot, uint32_t tok, float temperature = 0.0f, float top_p = 1.0f, int top_k = 0,
@@ -2804,13 +3680,15 @@ public:
         flush_pending_observe();
         uint32_t p = slot_pos[slot];
         forward_batch(&tok, &p, &slot, 1u, 1u, 1u, slot, false, p, false,
-                      observe_dspark && weights.dspark.loaded, 1u, out_diag);
+                      observe_dspark && has_drafter(), 1u, out_diag);
         slot_pos[slot] = p + 1u;
-        if (observe_dspark && weights.dspark.loaded) {
+        if (observe_dspark && has_drafter()) {
             dspark_observe(slot, p, 1u, 0u, 1u);
         }
         stats.tokens_emitted++;
-        return sample_row(0, temperature, top_p, top_k);
+        return (weights.dflash2.loaded && temperature > 0.0f)
+            ? sample_row_gumbel(0, p, temperature, top_p, top_k, slot_seed[slot])
+            : sample_row(0, temperature, top_p, top_k);
     }
 
     void decode_step_batch(const uint32_t* active_slots, const uint32_t* toks, uint32_t n_active,
@@ -2834,15 +3712,257 @@ public:
         }
     }
 
+    // General-Parent Calibrated DFlash2 Speculative Tree Verify (Exact T=0 Greedy + Exact Keyed Gumbel-Max T>0!)
+    // Branches at ANY depth 0..6 where conditional probability splits, maximizing E[tokens] / (T_verify(B) + T_prop)!
+    std::vector<uint32_t> decode_step_dflash2_tree(uint32_t slot, uint32_t anchor_tok,
+                                                   float temperature = 0.0f, float top_p = 1.0f, int top_k = 0) {
+        uint32_t max_k = (uint32_t)std::clamp(draft_k, 1, 7);
+        uint32_t p0 = slot_pos[slot];
+        double prop_ms = dflash2_run_gpu(&slot, &anchor_tok, &p0, 1u, max_k);
+        t_prop_ema = 0.85f * t_prop_ema + 0.15f * (float)prop_ms;
+
+        const uint32_t* ui    = (const uint32_t*)df2_ui.cpu_ptr;
+        const float* probs    = (const float*)df2_edge_probs.cpu_ptr;
+        const float* e_logits = (const float*)df2_edge_logits.cpu_ptr;
+        auto p_at = [&](uint32_t e, uint32_t prev_c, uint32_t c) -> float {
+            return probs[((size_t)e * 16u + prev_c) * 16u + c];
+        };
+        auto z_at = [&](uint32_t e, uint32_t prev_c, uint32_t c) -> float {
+            return e_logits[((size_t)e * 16u + prev_c) * 16u + c];
+        };
+
+        const uint64_t seed = slot_seed[slot];
+        const bool stoch = (temperature > 0.0f);
+        const float inv_t = stoch ? (1.0f / temperature) : 0.0f;
+        const bool allow_branch = (max_tree_br != 1);
+        const uint32_t eff_max_b = (stoch && !max_tree_b_overridden) ? std::max<uint32_t>(12u, (uint32_t)max_tree_b) : (uint32_t)max_tree_b;
+        const uint32_t max_b = use_bayes_pruner
+            ? (allow_branch ? std::clamp(eff_max_b, 8u, 16u) : (max_k + 1u))
+            : (max_k + 1u);
+
+        // Precompute per-node coupled/raw child probability distributions on demand
+        int      parent[16];
+        uint32_t depth[16];
+        uint32_t node_tok[16];
+        uint32_t node_cand[16];
+        float    node_raw_p[16];
+        float    reach_p[16];
+        float    child_prob[16][16];
+        bool     child_used[16][16];
+        float    child_cal_sum[16];
+        uint32_t n_children[16];
+
+        auto init_node_dist = [&](uint32_t u) {
+            for (uint32_t c = 0; c < 16u; ++c) { child_prob[u][c] = 0.0f; child_used[u][c] = false; }
+            child_cal_sum[u] = 0.0f;
+            n_children[u] = 0u;
+            uint32_t d = depth[u];
+            if (d >= max_k) return;
+            uint32_t prev_c = (u == 0u) ? 0u : node_cand[u];
+            if (!stoch) {
+                for (uint32_t c = 0; c < 16u; ++c) {
+                    if (ui[d * 16u + c] < VOCAB) child_prob[u][c] = std::max(p_at(d, prev_c, c), 0.0f);
+                }
+            } else {
+                uint64_t pkey = gumbel_pos_key(seed, p0 + d);
+                float sc[16];
+                float mx = -1e30f;
+                for (uint32_t c = 0; c < 16u; ++c) {
+                    uint32_t tok = ui[d * 16u + c];
+                    if (tok < VOCAB) {
+                        float g = gumbel_noise(pkey, tok);
+                        sc[c] = (z_at(d, prev_c, c) * inv_t + df2_gumbel_alpha * g) * df2_gumbel_beta;
+                        if (sc[c] > mx) mx = sc[c];
+                    } else {
+                        sc[c] = -1e30f;
+                    }
+                }
+                float sum = 0.0f;
+                for (uint32_t c = 0; c < 16u; ++c) {
+                    if (sc[c] > -1e20f) {
+                        child_prob[u][c] = std::exp(sc[c] - mx);
+                        sum += child_prob[u][c];
+                    }
+                }
+                if (sum > 0.0f) {
+                    float inv_s = 1.0f / sum;
+                    for (uint32_t c = 0; c < 16u; ++c) child_prob[u][c] *= inv_s;
+                }
+            }
+        };
+
+        parent[0] = -1;
+        depth[0] = 0u;
+        node_tok[0] = anchor_tok;
+        node_cand[0] = 0u;
+        node_raw_p[0] = 1.0f;
+        reach_p[0] = 1.0f;
+        init_node_dist(0u);
+
+        uint32_t built_B = 1u;
+        uint32_t best_B  = 1u;
+        float cur_emit   = 1.0f;
+        float best_rate  = 1.0f / (t_verify_ema[1] + t_prop_ema);
+
+        for (uint32_t nb = 2u; nb <= max_b; ++nb) {
+            int best_u = -1;
+            int best_c = -1;
+            float best_gain = 0.0f;
+            float best_raw  = 0.0f;
+
+            for (uint32_t u = 0u; u < built_B; ++u) {
+                if (depth[u] >= max_k) continue;
+                if (!allow_branch && n_children[u] >= 1u) continue;
+                uint32_t d = depth[u];
+                float rem_cap = std::max(0.0f, 0.99f - child_cal_sum[u]);
+                if (rem_cap <= 1e-4f) continue;
+                for (uint32_t c = 0; c < 16u; ++c) {
+                    if (child_used[u][c]) continue;
+                    uint32_t tok = ui[d * 16u + c];
+                    if (tok >= VOCAB) continue;
+                    float rp = child_prob[u][c];
+                    if (rp <= 1e-4f) continue;
+                    // Skip duplicate token among existing children of u
+                    bool dup = false;
+                    for (uint32_t v = u + 1u; v < built_B; ++v) {
+                        if (parent[v] == (int)u && node_tok[v] == tok) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    float cal_p = std::min(df2_calib[slot].prob(rp), rem_cap);
+                    float gain = reach_p[u] * cal_p;
+                    if (gain > best_gain) {
+                        best_gain = gain;
+                        best_u = (int)u;
+                        best_c = (int)c;
+                        best_raw = rp;
+                    }
+                }
+            }
+            if (best_u < 0 || best_gain < 0.015f) break;
+
+            uint32_t idx = built_B++;
+            parent[idx]     = best_u;
+            depth[idx]      = depth[best_u] + 1u;
+            node_tok[idx]   = ui[depth[best_u] * 16u + (uint32_t)best_c];
+            node_cand[idx]  = (uint32_t)best_c;
+            node_raw_p[idx] = best_raw;
+            reach_p[idx]    = best_gain;
+            child_used[best_u][best_c] = true;
+            child_cal_sum[best_u] += std::min(df2_calib[slot].prob(best_raw), std::max(0.0f, 0.99f - child_cal_sum[best_u]));
+            n_children[best_u]++;
+            init_node_dist(idx);
+
+            cur_emit += best_gain;
+            if (!use_bayes_pruner) {
+                best_B = built_B;
+            } else {
+                uint32_t n_splits = 0u;
+                for (uint32_t u = 0u; u < built_B; ++u) if (n_children[u] > 1u) n_splits += (n_children[u] - 1u);
+                float extra_ms = (n_splits > 0u) ? (0.35f * (float)n_splits) : 0.0f;
+                float rate = cur_emit / (t_verify_ema[built_B] + t_prop_ema + extra_ms);
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_B = built_B;
+                }
+            }
+        }
+
+        uint32_t B = best_B;
+        bool is_branching = false;
+        uint32_t toks[16], pos[16], sl[16];
+        for (uint32_t i = 0u; i < B; ++i) {
+            toks[i] = node_tok[i];
+            pos[i]  = p0 + depth[i];
+            sl[i]   = slot;
+            if (i > 0u && parent[i] != (int)(i - 1u)) is_branching = true;
+        }
+
+        TreeVerifyLayout tlay{};
+        if (is_branching) {
+            tlay.enabled = true;
+            tlay.base_pos = p0;
+            tlay.build_from_parents(B, parent, depth);
+        }
+
+        double ver_ms = forward_batch(toks, pos, sl, B, 1u, B, slot, false, p0, (B > 1u), true, (B > 1u) ? 2u : 1u,
+                                      nullptr, nullptr, tlay.enabled ? &tlay : nullptr);
+        if (B >= 1u && B <= 16u && ver_ms > 1.0 && ver_ms < 200.0) {
+            if (!t_verify_scaled) {
+                float scale = std::clamp((float)ver_ms / t_verify_ema[B], 0.25f, 2.5f);
+                if (std::fabs(scale - 1.0f) > 0.18f) {
+                    for (uint32_t bi = 1u; bi <= 16u; ++bi) t_verify_ema[bi] *= scale;
+                } else {
+                    t_verify_ema[B] = 0.85f * t_verify_ema[B] + 0.15f * (float)ver_ms;
+                }
+                t_verify_scaled = true;
+            } else {
+                t_verify_ema[B] = 0.85f * t_verify_ema[B] + 0.15f * (float)ver_ms;
+            }
+        }
+
+        // Exact Tree Walk Verification (T=0 GPU argmax; T>0 exact keyed Gumbel-Max nucleus!)
+        const uint32_t* am = (const uint32_t*)argmax_buf.cpu_ptr;
+        std::vector<uint32_t> emitted;
+        emitted.reserve(8);
+        uint32_t kept_rows[8];
+        uint32_t n_kept = 1u;
+        kept_rows[0] = 0u;
+        uint32_t cur_u = 0u;
+        uint32_t accepted = 0u;
+
+        while (true) {
+            uint32_t tok = stoch
+                ? sample_row_gumbel(cur_u, p0 + depth[cur_u], temperature, top_p, top_k, seed)
+                : am[cur_u];
+            emitted.push_back(tok);
+
+            int hit_v = -1;
+            for (uint32_t v = cur_u + 1u; v < B; ++v) {
+                if (parent[v] == (int)cur_u) {
+                    bool hit = (node_tok[v] == tok);
+                    df2_calib[slot].update(node_raw_p[v], hit);
+                    if (hit && hit_v < 0) hit_v = (int)v;
+                }
+            }
+            if (hit_v < 0) break;
+            cur_u = (uint32_t)hit_v;
+            kept_rows[n_kept++] = cur_u;
+            accepted++;
+        }
+
+        slot_pos[slot] = p0 + n_kept;
+        if (tlay.enabled) {
+            commit_general_tree_state(slot, p0, B, kept_rows, n_kept);
+        } else if (B > 1u && accepted < B - 1u) {
+            slot_pos[slot] = p0 + B;
+            rollback_slot_conv(slot, accepted, B - 1u, false);
+        }
+
+        if (B > 1u) {
+            slot_acc_ema[slot] = 0.65f * slot_acc_ema[slot] + 0.35f * ((float)accepted / (float)(B - 1u));
+        }
+        pending_obs_list[slot] = {true, slot, p0, B, 0u, n_kept};
+
+        stats.draft_proposed += (B - 1u);
+        stats.draft_accepted += accepted;
+        stats.spec_cycles++;
+        stats.tokens_emitted += emitted.size();
+        return emitted;
+    }
+
     std::vector<uint32_t> decode_step_dspark(uint32_t slot, uint32_t anchor_tok,
                                              float temperature = 0.0f, float top_p = 1.0f, int top_k = 0) {
-        if (!weights.dspark.loaded || draft_k <= 0) {
+        if (!has_drafter() || draft_k <= 0) {
             return {decode_step_ar(slot, anchor_tok, temperature, top_p, top_k, false)};
+        }
+        if (weights.dflash2.loaded) {
+            return decode_step_dflash2_tree(slot, anchor_tok, temperature, top_p, top_k);
         }
         uint32_t max_k = (uint32_t)std::clamp(draft_k, 1, 7);
         uint32_t p0 = slot_pos[slot];
         uint32_t want_br = (max_tree_br > 0) ? (uint32_t)max_tree_br : ((temperature > 0.0f) ? 2u : 1u);
-        uint32_t tree_br = (use_bayes_pruner && (use_q4_markov || use_q8_markov) && want_br >= 2u)
+        bool can_tree = (use_q4_markov || use_q8_markov);
+        uint32_t tree_br = (use_bayes_pruner && can_tree && want_br >= 2u)
             ? std::clamp(want_br, 1u, 4u) : 1u;
 
         uint32_t br_drafts[MAX_SLOTS][8] = {};
@@ -2908,8 +4028,9 @@ public:
 
         uint32_t act_br_idx[4] = {}, act_br_k[4] = {}, act_br_off[4] = {};
         uint32_t n_br = 0u;
-        uint32_t toks[16], pos[16], sl[16];
-        toks[0] = anchor_tok; pos[0] = p0; sl[0] = slot;
+        uint32_t toks[16], pos[16], sl[16], d_depth[16];
+        int d_parent[16];
+        toks[0] = anchor_tok; pos[0] = p0; sl[0] = slot; d_parent[0] = -1; d_depth[0] = 0u;
         uint32_t cur_row = 1u;
         for (uint32_t b = 0u; b < tree_br; ++b) {
             if (kb[b] == 0u) continue;
@@ -2920,6 +4041,8 @@ public:
                 toks[cur_row] = br_drafts[b][i];
                 pos[cur_row]  = p0 + 1u + i;
                 sl[cur_row]   = slot;
+                d_parent[cur_row] = (i == 0u) ? 0 : (int)(cur_row - 1u);
+                d_depth[cur_row]  = 1u + i;
                 cur_row++;
             }
             n_br++;
@@ -2930,7 +4053,7 @@ public:
         if (n_br >= 2u) {
             tlay.enabled = true;
             tlay.base_pos = p0;
-            for (uint32_t i = 0u; i < 4u; ++i) tlay.br_off[i] = (i < n_br) ? act_br_off[i] : 9999u;
+            tlay.build_from_parents(B, d_parent, d_depth);
         }
 
         double ver_ms = forward_batch(toks, pos, sl, B, 1u, B, slot, false, p0, (B > 1u), true, (B > 1u) ? 2u : 1u,
@@ -3010,7 +4133,10 @@ public:
 
         slot_pos[slot] = p0 + 1u + accepted;
         if (tlay.enabled) {
-            commit_tree_branch_state(slot, p0, B, act_br_off[win_br], accepted, (win_br > 0u && accepted > 0u));
+            uint32_t kept_rows[8];
+            kept_rows[0] = 0u;
+            for (uint32_t i = 0u; i < accepted; ++i) kept_rows[1u + i] = act_br_off[win_br] + i;
+            commit_general_tree_state(slot, p0, B, kept_rows, 1u + accepted);
         } else if (n_br == 1u && accepted < act_br_k[0]) {
             slot_pos[slot] = p0 + B;
             rollback_slot_conv(slot, accepted, act_br_k[0], false);
@@ -3045,7 +4171,7 @@ public:
                                   const float* temps, const float* top_ps, const int* top_ks,
                                   uint32_t out_emitted[MAX_SLOTS][8], uint32_t out_counts[MAX_SLOTS]) {
         if (n_active == 0u) return;
-        if (!weights.dspark.loaded || draft_k <= 0) {
+        if (!has_drafter() || draft_k <= 0) {
             uint32_t out1[MAX_SLOTS];
             decode_step_batch(active_slots, anchor_toks, n_active, temps, top_ps, top_ks, out1);
             for (uint32_t r = 0; r < n_active; ++r) { out_emitted[r][0] = out1[r]; out_counts[r] = 1u; }
@@ -3059,16 +4185,71 @@ public:
         }
 
         uint32_t max_k = (uint32_t)std::clamp(draft_k, 1, 7);
-        // Keep n_active * prop_k <= 16 so q4_unembed stays inside 1 SINGLE BM=16 tile! (n=4->k=4, n=3->k=5, n=2->k=7)
-        uint32_t prop_k = (use_bayes_pruner && n_active >= 4u) ? std::min<uint32_t>(max_k, 4u)
+        // DFlash2 32K shortlist head is only 42.5 MiB -> propose full max_k=7 even at c4!
+        // DSpark 200K head stays inside 1 BM=16 tile (n=4->k=4, n=3->k=5, n=2->k=7).
+        uint32_t prop_k = weights.dflash2.loaded ? max_k
+                        : ((use_bayes_pruner && n_active >= 4u) ? std::min<uint32_t>(max_k, 4u)
                         : (use_bayes_pruner && n_active == 3u) ? std::min<uint32_t>(max_k, 5u)
-                        : max_k;
+                        : max_k);
         uint32_t p0[MAX_SLOTS] = {};
         for (uint32_t r = 0; r < n_active; ++r) p0[r] = slot_pos[active_slots[r]];
 
         uint32_t drafts[MAX_SLOTS][8] = {};
         float confs[MAX_SLOTS][8] = {};
-        double prop_ms = dspark_propose_batch(active_slots, anchor_toks, p0, n_active, prop_k, drafts, confs);
+        double prop_ms = 0.0;
+        if (weights.dflash2.loaded) {
+            prop_ms = dflash2_run_gpu(active_slots, anchor_toks, p0, n_active, prop_k);
+            const uint32_t* ui    = (const uint32_t*)df2_ui.cpu_ptr;
+            const float* probs    = (const float*)df2_edge_probs.cpu_ptr;
+            const float* e_logits = (const float*)df2_edge_logits.cpu_ptr;
+            for (uint32_t r = 0u; r < n_active; ++r) {
+                uint32_t s = active_slots[r];
+                bool stoch = (temps[r] > 0.0f);
+                float inv_t = stoch ? (1.0f / temps[r]) : 0.0f;
+                uint64_t seed = slot_seed[s];
+                uint32_t prev_c = 0u;
+                for (uint32_t e = 0u; e < prop_k; ++e) {
+                    uint32_t row_u = (r * prop_k + e) * 16u;
+                    size_t edge_off = (((size_t)r * 7u + e) * 16u + prev_c) * 16u;
+                    if (!stoch) {
+                        uint32_t best_c = 0u;
+                        float best_p = -1.0f;
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            uint32_t tok = ui[row_u + c];
+                            float pr = probs[edge_off + c];
+                            if (tok < VOCAB && pr > best_p) { best_p = pr; best_c = c; }
+                        }
+                        drafts[r][e] = ui[row_u + best_c];
+                        confs[r][e]  = std::max(best_p, 0.0f);
+                        prev_c = best_c;
+                    } else {
+                        uint64_t pkey = gumbel_pos_key(seed, p0[r] + e);
+                        float sc[16];
+                        float mx = -1e30f;
+                        uint32_t best_c = 0u;
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            uint32_t tok = ui[row_u + c];
+                            if (tok < VOCAB) {
+                                float g = gumbel_noise(pkey, tok);
+                                sc[c] = (e_logits[edge_off + c] * inv_t + df2_gumbel_alpha * g) * df2_gumbel_beta;
+                                if (sc[c] > mx) { mx = sc[c]; best_c = c; }
+                            } else {
+                                sc[c] = -1e30f;
+                            }
+                        }
+                        float sum = 0.0f;
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            if (sc[c] > -1e20f) sum += std::exp(sc[c] - mx);
+                        }
+                        drafts[r][e] = ui[row_u + best_c];
+                        confs[r][e]  = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                        prev_c = best_c;
+                    }
+                }
+            }
+        } else {
+            prop_ms = dspark_propose_batch(active_slots, anchor_toks, p0, n_active, prop_k, drafts, confs);
+        }
         max_k = prop_k;
         if (!batch_ms_scaled) prop_batch_ms_ema = (float)prop_ms;
         else                  prop_batch_ms_ema = 0.85f * prop_batch_ms_ema + 0.15f * (float)prop_ms;
@@ -3089,8 +4270,7 @@ public:
         float E_tot = (float)n_active;
         const uint32_t MAX_BATCH_VERIFY_M = (uint32_t)std::clamp(c4_max_m, 8, 32);
         auto pred_ms = [&](uint32_t m) -> float {
-            float tile_step = (m > 16u) ? 2.5f : 0.0f;
-            return batch_base_ms_ema + batch_per_tok_ms_ema * (float)m + prop_batch_ms_ema + tile_step;
+            return batch_base_ms_ema + batch_per_tok_ms_ema * (float)m + prop_batch_ms_ema;
         };
         if (use_bayes_pruner) {
             while (M_tot < MAX_BATCH_VERIFY_M) {
@@ -3171,7 +4351,9 @@ public:
             uint32_t accepted = 0u;
             uint32_t n_emit = 0u;
             if (k == 0u) {
-                out_emitted[r][n_emit++] = sample_row(off, temps[r], top_ps[r], top_ks[r]);
+                out_emitted[r][n_emit++] = (weights.dflash2.loaded && temps[r] > 0.0f)
+                    ? sample_row_gumbel(off, p0[r], temps[r], top_ps[r], top_ks[r], slot_seed[s])
+                    : sample_row(off, temps[r], top_ps[r], top_ks[r]);
             } else if (temps[r] <= 0.0f) {
                 for (uint32_t i = 0; i < k; ++i) {
                     if (am[off + i] == drafts[r][i]) {
@@ -3183,6 +4365,23 @@ public:
                     }
                 }
                 if (accepted == k) out_emitted[r][n_emit++] = am[off + k];
+            } else if (weights.dflash2.loaded) {
+                // Exact Keyed Gumbel-Max Coupling Verification (100% lossless exact top-k/top-p categorical distribution!)
+                uint64_t seed = slot_seed[s];
+                bool rejected = false;
+                for (uint32_t i = 0; i < k; ++i) {
+                    uint32_t tok = sample_row_gumbel(off + i, p0[r] + i, temps[r], top_ps[r], top_ks[r], seed);
+                    out_emitted[r][n_emit++] = tok;
+                    if (tok == drafts[r][i]) {
+                        accepted++;
+                    } else {
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    out_emitted[r][n_emit++] = sample_row_gumbel(off + k, p0[r] + k, temps[r], top_ps[r], top_ks[r], seed);
+                }
             } else {
                 bool rejected = false;
                 for (uint32_t i = 0; i < k; ++i) {
@@ -3409,7 +4608,7 @@ public:
             double t_in = time_gpu(3, [&]{ encode_bf16_linear(norm_q.gpu_addr, l0.in_proj.gpu_addr, in_proj_out.gpu_addr, M, 8600u, H); });
             double t_o  = time_gpu(3, [&]{ encode_bf16_linear(attn_out.gpu_addr, l0.o_proj.gpu_addr, o_out.gpu_addr, M, H, 3072u); });
             double t_sconv_h = time_gpu(3, [&]{
-                InkConvParams cp{M, H, H, 0u, 2u | 8u, 3u * H, 1u, M, {0,0,0,0}, {0,0,0,0}, {0,1,2,3}};
+                InkConvParams cp{M, H, H, 0u, 2u | 8u, 3u * H, 1u, M, {0,0,0,0}, {0,0,0,0}, {0,1,2,3}, {}};
                 uint64_t pa = mm_push_constants(ctx, &cp, sizeof(cp));
                 mm_enc_set_pipeline(ctx, p_short_conv_prefill);
                 mm_argtable_set_addr(at, 0, o_out.gpu_addr); mm_argtable_set_addr(at, 1, l0.attn_sconv.gpu_addr);
@@ -3419,7 +4618,7 @@ public:
                 mm_enc_dispatch_tg(ctx, (H + 63u) / 64u, (M + 63u) >> 6, 1, 64, 1, 1);
             });
             double t_sconv_kv = time_gpu(3, [&]{
-                InkConvParams cp{M, 1024u, 8600u, 3072u, 0u, 3u * 1024u, 1u, M, {0,0,0,0}, {0,0,0,0}, {0,1,2,3}};
+                InkConvParams cp{M, 1024u, 8600u, 3072u, 0u, 3u * 1024u, 1u, M, {0,0,0,0}, {0,0,0,0}, {0,1,2,3}, {}};
                 uint64_t pa = mm_push_constants(ctx, &cp, sizeof(cp));
                 mm_enc_set_pipeline(ctx, p_short_conv_prefill);
                 mm_argtable_set_addr(at, 0, in_proj_out.gpu_addr); mm_argtable_set_addr(at, 1, l0.k_sconv.gpu_addr);
@@ -3439,7 +4638,7 @@ public:
                 mm_enc_set_argtable(ctx, at); mm_enc_dispatch_tg(ctx, M / 32u, HQ, 1, 128, 1, 1);
             });
             double t_flash_glob = time_gpu(3, [&]{
-                InkFlashParams fp{M, 0u, 6552u, 3456u, 6528u, MAX_GLOBAL_CTX, 0u, 0u};
+                InkFlashParams fp{M, 0u, 6552u, 3456u, 6528u, max_global_ctx, 0u, 0u};
                 uint64_t pa = mm_push_constants(ctx, &fp, sizeof(fp));
                 mm_enc_set_pipeline(ctx, p_attn_prefill_flash_nax);
                 mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);
@@ -3672,6 +4871,94 @@ public:
                        c_full - (c_in + c_o + c_moe + c_ctrl + c_un));
             }
 
+            // X-ray breakdown of DFlash2 propose (c1 M=8/k=7 AND c4 M=32/k=7)!
+            if (weights.dflash2.loaded) {
+                printf("\n=== X-RAY: DFLASH2-NVFP4 PROPOSE BREAKDOWN ===\n");
+                for (uint32_t ns : {1u, 4u}) {
+                    uint32_t M_df = ns * DF2_BLOCK;
+                    uint32_t m_tiles = (M_df + 15u) >> 4;
+                    uint32_t hr = ns * 7u;
+                    auto t_convp = time_gpu(5, [&]{
+                        for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                            encode_bf16_linear(df2_x.gpu_addr, weights.dflash2.layers[dl].attn_conv_proj.gpu_addr, df2_dyn.gpu_addr, M_df, 576u, H, false);
+                            encode_bf16_linear(df2_x.gpu_addr, weights.dflash2.layers[dl].mlp_conv_proj.gpu_addr, df2_dyn.gpu_addr, M_df, 576u, H, false);
+                            mm_enc_barrier(ctx);
+                        }
+                    });
+                    auto t_qkv = time_gpu(5, [&]{
+                        for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                            const auto& lw = weights.dflash2.layers[dl];
+                            InkNvfp4Params np{M_df, 6144u, H, lw.qkv.split1, lw.qkv.split2, 0u, lw.qkv.s2[0], lw.qkv.s2[1], lw.qkv.s2[2], 0u};
+                            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+                            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_bf16_nax);
+                            mm_argtable_set_addr(at, 0, df2_xc.gpu_addr); mm_argtable_set_addr(at, 1, lw.qkv.w.gpu_addr);
+                            mm_argtable_set_addr(at, 2, lw.qkv.s.gpu_addr); mm_argtable_set_addr(at, 3, df2_qkv.gpu_addr);
+                            mm_argtable_set_addr(at, 4, pn); mm_enc_set_argtable(ctx, at);
+                            mm_enc_dispatch_tg(ctx, (6144u + 63u) >> 6, m_tiles, 1, 128, 1, 1); mm_enc_barrier(ctx);
+                        }
+                    });
+                    auto t_o = time_gpu(5, [&]{
+                        for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                            const auto& lw = weights.dflash2.layers[dl];
+                            InkNvfp4Params np{M_df, H, 4096u, 0xFFFFFFFFu, 0xFFFFFFFFu, 2u, lw.o_proj.s2[0], 1.0f, 1.0f, 0u};
+                            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+                            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_nax_sk);
+                            mm_argtable_set_addr(at, 0, df2_attn_out.gpu_addr); mm_argtable_set_addr(at, 1, lw.o_proj.w.gpu_addr);
+                            mm_argtable_set_addr(at, 2, lw.o_proj.s.gpu_addr); mm_argtable_set_addr(at, 3, sk_partial.gpu_addr);
+                            mm_argtable_set_addr(at, 4, pn); mm_enc_set_argtable(ctx, at);
+                            mm_enc_dispatch_tg(ctx, (H + 31u) >> 5, 2u, m_tiles, 128, 1, 1); mm_enc_barrier(ctx);
+                        }
+                    });
+                    auto t_gu = time_gpu(5, [&]{
+                        for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                            const auto& lw = weights.dflash2.layers[dl];
+                            InkNvfp4Params np{M_df, 2u * DF2_INTER, H, lw.gu.split1, lw.gu.split2, 0u, lw.gu.s2[0], lw.gu.s2[1], 1.0f, 0u};
+                            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+                            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_bf16_nax);
+                            mm_argtable_set_addr(at, 0, df2_xc.gpu_addr); mm_argtable_set_addr(at, 1, lw.gu.w.gpu_addr);
+                            mm_argtable_set_addr(at, 2, lw.gu.s.gpu_addr); mm_argtable_set_addr(at, 3, df2_gu.gpu_addr);
+                            mm_argtable_set_addr(at, 4, pn); mm_enc_set_argtable(ctx, at);
+                            mm_enc_dispatch_tg(ctx, (2u * DF2_INTER + 63u) >> 6, m_tiles, 1, 128, 1, 1); mm_enc_barrier(ctx);
+                        }
+                    });
+                    auto t_dn = time_gpu(5, [&]{
+                        for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                            const auto& lw = weights.dflash2.layers[dl];
+                            InkNvfp4Params np{M_df, H, DF2_INTER, 0xFFFFFFFFu, 0xFFFFFFFFu, 4u, lw.down_proj.s2[0], 1.0f, 1.0f, 0u};
+                            uint64_t pn = mm_push_constants(ctx, &np, sizeof(np));
+                            mm_enc_set_pipeline(ctx, p_gemm_nvfp4_nax_sk);
+                            mm_argtable_set_addr(at, 0, df2_act.gpu_addr); mm_argtable_set_addr(at, 1, lw.down_proj.w.gpu_addr);
+                            mm_argtable_set_addr(at, 2, lw.down_proj.s.gpu_addr); mm_argtable_set_addr(at, 3, sk_partial.gpu_addr);
+                            mm_argtable_set_addr(at, 4, pn); mm_enc_set_argtable(ctx, at);
+                            mm_enc_dispatch_tg(ctx, (H + 31u) >> 5, 4u, m_tiles, 128, 1, 1); mm_enc_barrier(ctx);
+                        }
+                    });
+                    auto t_head = time_gpu(5, [&]{
+                        InkQ4Params qp{hr, DF2_SHORTLIST, H, 0u}; uint64_t pq = mm_push_constants(ctx, &qp, sizeof(qp));
+                        mm_enc_set_pipeline(ctx, p_gemm_q4_nax);
+                        mm_argtable_set_addr(at, 0, df2_head_in.gpu_addr); mm_argtable_set_addr(at, 1, weights.dflash2.q4_shortlist.w.gpu_addr);
+                        mm_argtable_set_addr(at, 2, weights.dflash2.q4_shortlist.s.gpu_addr); mm_argtable_set_addr(at, 3, weights.dflash2.q4_shortlist.b.gpu_addr);
+                        mm_argtable_set_addr(at, 4, df2_short_logits.gpu_addr); mm_argtable_set_addr(at, 5, pq);
+                        mm_enc_set_argtable(ctx, at); mm_enc_dispatch_tg(ctx, (DF2_SHORTLIST + 63u) >> 6, (hr + 15u) >> 4, 1, 128, 1, 1);
+                    });
+                    auto t_edges = time_gpu(5, [&]{
+                        InkDf2EdgesParams ep{ns, 7u, VOCAB, DF2_SOFTCAP, weights.dflash2.pred_cb.s2[0], weights.dflash2.succ_cb.s2[0], 0u, 0u, {100,101,102,103}};
+                        uint64_t pe = mm_push_constants(ctx, &ep, sizeof(ep));
+                        mm_enc_set_pipeline(ctx, p_df2_edges_nvfp4);
+                        mm_argtable_set_addr(at, 0, df2_uv.gpu_addr); mm_argtable_set_addr(at, 1, df2_ui.gpu_addr);
+                        mm_argtable_set_addr(at, 2, df2_sel_h.gpu_addr); mm_argtable_set_addr(at, 3, weights.dflash2.pred_cb.w.gpu_addr);
+                        mm_argtable_set_addr(at, 4, weights.dflash2.pred_cb.s.gpu_addr); mm_argtable_set_addr(at, 5, weights.dflash2.succ_cb.w.gpu_addr);
+                        mm_argtable_set_addr(at, 6, weights.dflash2.succ_cb.s.gpu_addr); mm_argtable_set_addr(at, 7, df2_edge_probs.gpu_addr);
+                        mm_argtable_set_addr(at, 8, df2_edge_logits.gpu_addr); mm_argtable_set_addr(at, 9, pe);
+                        mm_enc_set_argtable(ctx, at); mm_enc_dispatch_tg(ctx, 16, 7, ns, 32, 1, 1);
+                    });
+                    uint32_t act_s[4] = {0, 1, 2, 3}, anc_t[4] = {100, 101, 102, 103}, anc_p[4] = {64, 64, 64, 64};
+                    uint32_t od[MAX_SLOTS][8] = {}; float oc[MAX_SLOTS][8] = {};
+                    double t_full = dflash2_propose_batch(act_s, anc_t, anc_p, ns, 7u, od, oc, 1u);
+                    printf("  [DF2 ns=%u M=%2u hr=%2u] 10xconvp=%.2f 5Lqkv=%.2f 5Lo=%.2f 5Lgu=%.2f 5Ldn=%.2f head32k=%.2f edges=%.2f | full=%.2f ms\n",
+                           ns, M_df, hr, t_convp, t_qkv, t_o, t_gu, t_dn, t_head, t_edges, t_full);
+                }
+            }
             // X-ray breakdown of DSpark propose (c1 M=8/k=7 AND c4 M=32/k=4) + non-GEMM "other" at B=1/B=8!
             if (weights.dspark.loaded) {
                 printf("\n=== X-RAY: DSPARK PROPOSE & NON-GEMM 'OTHER' BREAKDOWN ===\n");
@@ -3757,7 +5044,7 @@ public:
                     });
                     double t_conv = time_gpu(3, [&]{
                         for (uint32_t v = 0; v < 48u; ++v) {
-                            InkConvParams cp{B, H, H, 0u, 2u, 1u, B, 0u, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
+                            InkConvParams cp{B, H, H, 0u, 2u, 1u, B, 0u, {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {}};
                             uint64_t pa = mm_push_constants(ctx, &cp, sizeof(cp));
                             mm_enc_set_pipeline(ctx, p_short_conv);
                             mm_argtable_set_addr(at, 0, o_out.gpu_addr); mm_argtable_set_addr(at, 1, weights.layers[VISIT_ORDER[v]].attn_sconv.gpu_addr);
@@ -3770,8 +5057,8 @@ public:
                     double t_attn = time_gpu(3, [&]{
                         for (uint32_t v = 0; v < 48u; ++v) {
                             const auto& lw = weights.layers[VISIT_ORDER[v]];
-                            uint32_t kv_ring = lw.is_global ? MAX_GLOBAL_CTX : SWA_RING;
-                            InkAttnParams ap{B, 6552u, 3456u, 6528u, kv_ring, lw.is_global ? 0u : SWA_WIN, 1u, HKV * kv_ring * HD, 0u, {0,0,0,0}};
+                            uint32_t kv_ring = lw.is_global ? max_global_ctx : SWA_RING;
+                            InkAttnParams ap{B, 6552u, 3456u, 6528u, kv_ring, lw.is_global ? 0u : SWA_WIN, 1u, HKV * kv_ring * HD, 0u, 0u, {}, {}};
                             uint64_t pa = mm_push_constants(ctx, &ap, sizeof(ap));
                             mm_enc_set_pipeline(ctx, p_attn_decode_gqa3);
                             mm_argtable_set_addr(at, 0, q_buf.gpu_addr); mm_argtable_set_addr(at, 1, r_buf.gpu_addr);

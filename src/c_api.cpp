@@ -38,6 +38,21 @@ void ink2_reset_slot(void* handle, uint32_t slot) {
     static_cast<ink2::Inkling2Engine*>(handle)->reset_slot(slot);
 }
 
+void ink2_set_slot_seed(void* handle, uint32_t slot, uint64_t seed) {
+    if (!handle) return;
+    static_cast<ink2::Inkling2Engine*>(handle)->set_slot_seed(slot, seed);
+}
+
+const char* ink2_get_drafter_name(void* handle) {
+    if (!handle) return "none";
+    return static_cast<ink2::Inkling2Engine*>(handle)->drafter_name();
+}
+
+uint32_t ink2_get_max_ctx(void* handle) {
+    if (!handle) return 0;
+    return static_cast<ink2::Inkling2Engine*>(handle)->max_global_ctx;
+}
+
 void ink2_copy_slot(void* handle, uint32_t src_slot, uint32_t dst_slot, uint32_t prefix_len) {
     if (!handle) return;
     static_cast<ink2::Inkling2Engine*>(handle)->copy_slot_state(src_slot, dst_slot, prefix_len);

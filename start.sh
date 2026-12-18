@@ -8,7 +8,15 @@ cd "$DIR"
 HOST="${HOST:-${INK2_HOST:-0.0.0.0}}"
 PORT="${PORT:-${INK2_PORT:-8120}}"
 MODEL_ID="${MODEL_ID:-${INK2_MODEL_ID:-Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality}}"
-MODEL_DIR="${MODEL_DIR:-${INK2_MODEL_DIR:-$HOME/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality}}"
+if [[ -n "${MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$MODEL_DIR"
+elif [[ -n "${INK2_MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$INK2_MODEL_DIR"
+elif [[ -d "$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
+  MODEL_DIR="$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality"
+else
+  MODEL_DIR="$HOME/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"
+fi
 DRAFT_K="${DRAFT_K:-${INK2_DRAFT_K:-7}}"
 EXTRA_ARGS=()
 
@@ -62,7 +70,9 @@ while [[ $# -gt 0 ]]; do
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --draft-k) DRAFT_K="$2"; shift 2 ;;
-    --no-dspark|--bf16-head|--no-bayes-pruner|--q4-markov)
+    --max-ctx|--drafter|--dflash2-dir|--max-tree-br|--max-tree-b|--c4-max-m)
+      EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --no-dspark|--bf16-head|--q4-df2-head|--no-bayes-pruner|--q4-markov)
       EXTRA_ARGS+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -80,7 +90,7 @@ URL="http://127.0.0.1:${PORT}"
 ensure_built() {
   if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
     echo "Building libinkling2_mini_metal.dylib..."
-    make -j8 dylib
+    make -j4 dylib
   fi
 }
 

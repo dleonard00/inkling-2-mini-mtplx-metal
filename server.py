@@ -53,6 +53,15 @@ class Inkling2MetalLib:
         self.lib.ink2_reset_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         self.lib.ink2_reset_slot.restype = None
 
+        self.lib.ink2_set_slot_seed.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64]
+        self.lib.ink2_set_slot_seed.restype = None
+
+        self.lib.ink2_get_drafter_name.argtypes = [ctypes.c_void_p]
+        self.lib.ink2_get_drafter_name.restype = ctypes.c_char_p
+
+        self.lib.ink2_get_max_ctx.argtypes = [ctypes.c_void_p]
+        self.lib.ink2_get_max_ctx.restype = ctypes.c_uint32
+
         self.lib.ink2_copy_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
         self.lib.ink2_copy_slot.restype = None
 
@@ -121,6 +130,17 @@ class Inkling2MetalLib:
             "accept_pct": round(100.0 * acc / prop, 2) if prop > 0 else 0.0,
         }
 
+    def drafter_name(self) -> str:
+        if not self.handle:
+            return "none"
+        raw = self.lib.ink2_get_drafter_name(self.handle)
+        return raw.decode("utf-8") if raw else "none"
+
+    def max_ctx(self) -> int:
+        if not self.handle:
+            return 0
+        return int(self.lib.ink2_get_max_ctx(self.handle))
+
     def close(self):
         if self.handle:
             self.lib.ink2_destroy(self.handle)
@@ -137,6 +157,8 @@ class ActiveReq:
     top_k: int
     loop: asyncio.AbstractEventLoop
     out_q: asyncio.Queue
+    seed: Optional[int] = None
+    is_neutral_sampling: bool = True
     slot: int = -1
     last_tok: int = 0
     cached_tokens: int = 0
@@ -167,19 +189,29 @@ class Scheduler:
         self.stop_event.set()
         self.worker.join(timeout=10.0)
 
+    def _emit_batch(self, req: ActiveReq, tok_ids: List[int]) -> bool:
+        out_batch: List[int] = []
+        done = False
+        for tid in tok_ids:
+            if tid in STOP_IDS:
+                req.finished = True
+                req.finish_reason = "stop"
+                done = True
+                break
+            req.gen_count += 1
+            req.last_tok = tid
+            out_batch.append(tid)
+            if req.gen_count >= req.max_tokens:
+                req.finished = True
+                req.finish_reason = "length"
+                done = True
+                break
+        if out_batch:
+            req.loop.call_soon_threadsafe(req.out_q.put_nowait, ("toks", out_batch))
+        return done
+
     def _emit_token(self, req: ActiveReq, tok_id: int) -> bool:
-        if tok_id in STOP_IDS:
-            req.finished = True
-            req.finish_reason = "stop"
-            return True
-        req.gen_count += 1
-        req.last_tok = tok_id
-        req.loop.call_soon_threadsafe(req.out_q.put_nowait, ("tok", tok_id))
-        if req.gen_count >= req.max_tokens:
-            req.finished = True
-            req.finish_reason = "length"
-            return True
-        return False
+        return self._emit_batch(req, [tok_id])
 
     def _finish_req(self, req: ActiveReq, active: Dict[int, ActiveReq]):
         if req.slot >= 0:
@@ -225,26 +257,30 @@ class Scheduler:
                 rem = pids
 
             req.cached_tokens = cached
+            if req.seed is not None:
+                self.engine.lib.ink2_set_slot_seed(
+                    self.engine.handle, free_slot, ctypes.c_uint64(req.seed & 0xFFFFFFFFFFFFFFFF)
+                )
             obs = 1 if self.enable_dspark else 0
 
-            # If saving prefix cache for long prompts (>= 512 tokens) and slot 3 is free, prefill prefix chunk first!
+            # Incremental multi-turn prefix cache: save len(pids)-32 whenever >= 512 uncached tokens are prefilled!
+            # Gives O(N) wall-time on 128K multi-turn conversations AND ~50-65ms warm TTFT on repeat/follow-up queries!
             if (
-                cached == 0
+                len(rem) >= 512
                 and len(pids) >= 512
                 and free_slot != self.prefix_slot
                 and self.prefix_slot not in active
             ):
-                # Save len(pids)-32 tokens (skip_unembed via top_k=-2 + 1.8ms GPU active-window copy!)
-                # Hits BOTH exact-repeat AND tail-question/multi-turn warm queries with ~50-65ms warm TTFT!
-                # Also avoid crossing a MAX_M=4096 chunk boundary by <=256 tokens (saves an entire 18 GB weight pass!).
                 save_len = len(pids) - 32
-                rem_mod = save_len % 4096
-                if save_len > 4096 and 0 < rem_mod <= 256:
+                delta_save = save_len - cached
+                rem_mod = delta_save % 4096
+                if delta_save > 4096 and 0 < rem_mod <= 256:
                     save_len -= rem_mod
-                if save_len >= 256:
-                    arr_pre = (ctypes.c_uint32 * save_len)(*pids[:save_len])
+                    delta_save = save_len - cached
+                if delta_save >= 256:
+                    arr_pre = (ctypes.c_uint32 * delta_save)(*pids[cached:save_len])
                     self.engine.lib.ink2_prefill(
-                        self.engine.handle, free_slot, arr_pre, save_len,
+                        self.engine.handle, free_slot, arr_pre, delta_save,
                         ctypes.c_float(0.0), ctypes.c_float(1.0), ctypes.c_int(-2), ctypes.c_int(obs),
                     )
                     self.engine.lib.ink2_copy_slot(self.engine.handle, free_slot, self.prefix_slot, save_len)
@@ -264,10 +300,20 @@ class Scheduler:
     def _run_loop(self):
         active: Dict[int, ActiveReq] = {}
         emitted_buf = (ctypes.c_uint32 * 8)()
+        # Pre-allocate fixed c4 ctypes buffers once (zero per-cycle Python allocation overhead!)
+        c_slots = (ctypes.c_uint32 * self.MAX_ACTIVE)()
+        c_toks = (ctypes.c_uint32 * self.MAX_ACTIVE)()
+        c_temps = (ctypes.c_float * self.MAX_ACTIVE)()
+        c_topp = (ctypes.c_float * self.MAX_ACTIVE)()
+        c_topk = (ctypes.c_int * self.MAX_ACTIVE)()
+        c_out_flat = (ctypes.c_uint32 * (self.MAX_ACTIVE * 8))()
+        c_counts = (ctypes.c_uint32 * self.MAX_ACTIVE)()
+        c_out = (ctypes.c_uint32 * self.MAX_ACTIVE)()
+
         while not self.stop_event.is_set():
             self._admit_pending(active)
             if not active:
-                time.sleep(0.001)
+                time.sleep(0.0005)
                 continue
 
             if len(active) == 1:
@@ -278,10 +324,8 @@ class Scheduler:
                         ctypes.c_float(req.temperature), ctypes.c_float(req.top_p),
                         ctypes.c_int(req.top_k), emitted_buf,
                     ))
-                    for i in range(n):
-                        if self._emit_token(req, int(emitted_buf[i])):
-                            self._finish_req(req, active)
-                            break
+                    if self._emit_batch(req, [int(emitted_buf[i]) for i in range(n)]):
+                        self._finish_req(req, active)
                 else:
                     nt = int(self.engine.lib.ink2_decode_ar(
                         self.engine.handle, req.slot, req.last_tok,
@@ -291,31 +335,32 @@ class Scheduler:
                     if self._emit_token(req, nt):
                         self._finish_req(req, active)
             else:
-                # Batched concurrent decode across active slots (Full Lossless Batched DSpark + Multi-Stream Bayes-R*!)
+                # Native Metal Batch Replay across active slots (MTPLX 3.1.0 Neutral-Default Fast-Path + Batched DFlash2!)
                 slist = sorted(active.keys())
                 n = len(slist)
-                c_slots = (ctypes.c_uint32 * n)(*slist)
-                c_toks = (ctypes.c_uint32 * n)(*(active[s].last_tok for s in slist))
-                c_temps = (ctypes.c_float * n)(*(active[s].temperature for s in slist))
-                c_topp = (ctypes.c_float * n)(*(active[s].top_p for s in slist))
-                c_topk = (ctypes.c_int * n)(*(active[s].top_k for s in slist))
-                if self.enable_dspark and all(active[s].dspark_ready for s in slist):
-                    c_out_flat = (ctypes.c_uint32 * (n * 8))()
-                    c_counts = (ctypes.c_uint32 * n)()
+                all_ready = self.enable_dspark
+                for i, s in enumerate(slist):
+                    req = active[s]
+                    c_slots[i] = s
+                    c_toks[i] = req.last_tok
+                    c_temps[i] = req.temperature
+                    c_topp[i] = req.top_p
+                    c_topk[i] = req.top_k
+                    if not req.dspark_ready:
+                        all_ready = False
+                if all_ready:
                     self.engine.lib.ink2_decode_dspark_batch(
                         self.engine.handle, c_slots, c_toks, n, c_temps, c_topp, c_topk, c_out_flat, c_counts
                     )
                     for i, s in enumerate(slist):
                         req = active[s]
                         cnt = int(c_counts[i])
-                        for j in range(cnt):
-                            if self._emit_token(req, int(c_out_flat[i * 8 + j])):
-                                self._finish_req(req, active)
-                                break
+                        base = i * 8
+                        if self._emit_batch(req, [int(c_out_flat[base + j]) for j in range(cnt)]):
+                            self._finish_req(req, active)
                 else:
                     for s in slist:
                         active[s].dspark_ready = False
-                    c_out = (ctypes.c_uint32 * n)()
                     self.engine.lib.ink2_decode_batch(
                         self.engine.handle, c_slots, c_toks, n, c_temps, c_topp, c_topk, c_out
                     )
@@ -400,7 +445,16 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "model": model_id, "dspark": enable_dspark, "stats": engine.stats()}
+        return {
+            "status": "ok",
+            "model": model_id,
+            "dspark": enable_dspark,
+            "drafter": engine.drafter_name(),
+            "max_ctx": engine.max_ctx(),
+            "neutral_default_fast_path": True,
+            "batch_replay_slots": Scheduler.MAX_ACTIVE,
+            "stats": engine.stats(),
+        }
 
     @app.get("/v1/models")
     async def models():
@@ -425,13 +479,23 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
         temp = float(body.get("temperature", 0.0))
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0))
+        # MTPLX 3.1.0 Neutral-Default Fast-Path: explicit neutral defaults (min_p=0, rep_pen=1, logit_bias={}) stay on batched GPU!
+        min_p = float(body.get("min_p") or 0.0)
+        rep_pen = float(body.get("repetition_penalty") if body.get("repetition_penalty") is not None else 1.0)
+        pres_pen = float(body.get("presence_penalty") or 0.0)
+        freq_pen = float(body.get("frequency_penalty") or 0.0)
+        logit_bias = body.get("logit_bias") or {}
+        is_neutral = (min_p == 0.0 and rep_pen == 1.0 and pres_pen == 0.0 and freq_pen == 0.0 and not logit_bias)
+        seed_raw = body.get("seed")
+        seed = int(seed_raw) if seed_raw is not None else None
         stream = bool(body.get("stream", False))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         loop = asyncio.get_running_loop()
         out_q: asyncio.Queue = asyncio.Queue()
-        req = ActiveReq(req_id, prompt_ids, max_tokens, temp, top_p, top_k, loop, out_q)
+        req = ActiveReq(req_id, prompt_ids, max_tokens, temp, top_p, top_k, loop, out_q,
+                        seed=seed, is_neutral_sampling=is_neutral)
         scheduler.submit(req)
 
         if not stream:
@@ -440,7 +504,10 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
             usage: Dict[str, Any] = {}
             while True:
                 kind, payload = await out_q.get()
-                if kind == "tok":
+                if kind == "toks":
+                    for tid in payload:
+                        parser.feed(tid)
+                elif kind == "tok":
                     parser.feed(payload)
                 elif kind == "done":
                     finish_reason, usage = payload
@@ -463,13 +530,21 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
             mname = body.get("model", model_id)
             while True:
                 kind, payload = await out_q.get()
-                if kind == "tok":
-                    dt, dc = parser.feed(payload)
+                if kind in ("toks", "tok"):
+                    tids = payload if kind == "toks" else [payload]
+                    dt_parts: List[str] = []
+                    dc_parts: List[str] = []
+                    for tid in tids:
+                        dt, dc = parser.feed(tid)
+                        if dt:
+                            dt_parts.append(dt)
+                        if dc:
+                            dc_parts.append(dc)
                     delta: Dict[str, Any] = {}
-                    if dt:
-                        delta["reasoning_content"] = dt
-                    if dc:
-                        delta["content"] = dc
+                    if dt_parts:
+                        delta["reasoning_content"] = "".join(dt_parts)
+                    if dc_parts:
+                        delta["content"] = "".join(dc_parts)
                     if delta:
                         chunk = {
                             "id": req_id, "object": "chat.completion.chunk",
@@ -516,13 +591,19 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
         temp = float(body.get("temperature", 0.0))
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0))
+        min_p = float(body.get("min_p") or 0.0)
+        rep_pen = float(body.get("repetition_penalty") if body.get("repetition_penalty") is not None else 1.0)
+        is_neutral = (min_p == 0.0 and rep_pen == 1.0 and not (body.get("logit_bias") or {}))
+        seed_raw = body.get("seed")
+        seed = int(seed_raw) if seed_raw is not None else None
         stream = bool(body.get("stream", False))
         mname = body.get("model", model_id)
 
         req_id = f"msg_{uuid.uuid4().hex[:16]}"
         loop = asyncio.get_running_loop()
         out_q: asyncio.Queue = asyncio.Queue()
-        req = ActiveReq(req_id, prompt_ids, max_tokens, temp, top_p, top_k, loop, out_q)
+        req = ActiveReq(req_id, prompt_ids, max_tokens, temp, top_p, top_k, loop, out_q,
+                        seed=seed, is_neutral_sampling=is_neutral)
         scheduler.submit(req)
 
         if not stream:
@@ -531,7 +612,10 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
             usage: Dict[str, Any] = {}
             while True:
                 kind, payload = await out_q.get()
-                if kind == "tok":
+                if kind == "toks":
+                    for tid in payload:
+                        parser.feed(tid)
+                elif kind == "tok":
                     parser.feed(payload)
                 elif kind == "done":
                     fr, usage = payload
@@ -571,8 +655,18 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
             yield f"event: message_start\ndata: {json.dumps(start_evt)}\n\n"
             while True:
                 kind, payload = await out_q.get()
-                if kind == "tok":
-                    dt, dc = parser.feed(payload)
+                if kind in ("toks", "tok"):
+                    tids = payload if kind == "toks" else [payload]
+                    dt_parts: List[str] = []
+                    dc_parts: List[str] = []
+                    for tid in tids:
+                        dt, dc = parser.feed(tid)
+                        if dt:
+                            dt_parts.append(dt)
+                        if dc:
+                            dc_parts.append(dc)
+                    dt = "".join(dt_parts)
+                    dc = "".join(dc_parts)
                     if dt:
                         if cur_block != "thinking":
                             if cur_block is not None:
@@ -621,8 +715,12 @@ def main():
     p.add_argument("--metallib", default=str(Path(__file__).parent / "metal/kernels_inkling2.metal"), help="Path to Metal shader source or metallib")
     p.add_argument("--dylib", default=str(Path(__file__).parent / "build/libinkling2_mini_metal.dylib"), help="Path to compiled libinkling2_mini_metal.dylib")
     p.add_argument("--model-id", default=os.environ.get("MODEL_ID") or os.environ.get("INK2_MODEL_ID") or "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality", help="Served model ID")
-    p.add_argument("--no-dspark", action="store_true", help="Disable DSpark speculative decoding (pure AR)")
-    p.add_argument("--draft-k", type=int, default=int(os.environ.get("DRAFT_K") or os.environ.get("INK2_DRAFT_K") or 7), help="DSpark speculative draft horizon K (1..7)")
+    p.add_argument("--no-dspark", action="store_true", help="Disable speculative decoding (pure AR)")
+    p.add_argument("--drafter", default=None, choices=["auto", "dflash2", "dspark", "none"], help="Speculative drafter selection (env INK_DRAFTER)")
+    p.add_argument("--dflash2-dir", default=None, help="Path to NVFP4 DFlash2 checkpoint directory (env INK_DFLASH2_DIR)")
+    p.add_argument("--max-ctx", type=int, default=None, help="Max global KV context length (4096..131072, env INK_MAX_CTX)")
+    p.add_argument("--q4-df2-head", action="store_true", help="Use Q4-32K shortlist head for DFlash2 instead of BF16-32K")
+    p.add_argument("--draft-k", type=int, default=int(os.environ.get("DRAFT_K") or os.environ.get("INK2_DRAFT_K") or 7), help="Speculative draft horizon K (1..7)")
     p.add_argument("--bf16-head", action="store_true", help="Keep DSpark draft head in BF16 instead of Q4")
     p.add_argument("--no-bayes-pruner", action="store_true", help="Disable Bayes-optimal verify-depth pruning")
     p.add_argument("--q4-markov", action="store_true", help="Use Q4 Markov head instead of exact Q8 Markov head")
@@ -632,6 +730,14 @@ def main():
     p.add_argument("--tree-penalty-ms", type=float, default=None, help="Override INK_TREE_PENALTY_MS MoE extra-expert penalty (ms)")
     a = p.parse_args()
 
+    if a.drafter is not None:
+        os.environ["INK_DRAFTER"] = a.drafter
+    if a.dflash2_dir is not None:
+        os.environ["INK_DFLASH2_DIR"] = a.dflash2_dir
+    if a.max_ctx is not None:
+        os.environ["INK_MAX_CTX"] = str(a.max_ctx)
+    if a.q4_df2_head:
+        os.environ["INK_DF2_BF16_HEAD"] = "0"
     if a.max_tree_br is not None:
         os.environ["INK_MAX_TREE_BR"] = str(a.max_tree_br)
     if a.max_tree_b is not None:

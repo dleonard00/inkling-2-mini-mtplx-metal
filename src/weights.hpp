@@ -52,6 +52,24 @@ static constexpr uint32_t DSP_RANK = 256;
 static constexpr uint32_t DSP_N_TAPS = 4;
 static constexpr uint32_t DSP_TAPS[4] = {5, 23, 41, 48};
 
+// Optional 5-Layer Native NVFP4 DFlash2 Drafter (incoai/Inkling-2-Mini-DFlash2 / grant-ai NVFP4)
+static constexpr uint32_t DF2_LAYERS = 5;
+static constexpr uint32_t DF2_HQ = 32;
+static constexpr uint32_t DF2_HKV = 8;
+static constexpr uint32_t DF2_HD = 128;
+static constexpr uint32_t DF2_INTER = 6912;
+static constexpr uint32_t DF2_BLOCK = 8;
+static constexpr uint32_t DF2_MASK_TOK = 200056;
+static constexpr uint32_t DF2_WIN = 2048;
+static constexpr uint32_t DF2_RING = 2176; // >= 2048 + 8, multiple of 128
+static constexpr uint32_t DF2_CONV_G = 144; // 2304 / 16
+static constexpr uint32_t DF2_RANK = 256;
+static constexpr uint32_t DF2_TOPK = 16;
+static constexpr uint32_t DF2_SHORTLIST = 32768;
+static constexpr float    DF2_SOFTCAP = 30.0f;
+static constexpr float    DF2_THETA = 10000.0f;
+static constexpr float    DF2_EPS = 1e-6f;
+
 static constexpr uint32_t VISIT_ORDER[N_VISITS] = {
     0, 1, 2, 3, 4, 5,
     6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
@@ -189,6 +207,45 @@ struct DSparkWeights {
     ergo::Slice q4_unembed_b;  // [200058, 36] bf16
 };
 
+struct NVFP4Mat {
+    ergo::Slice w; // U8 [N, K/2]
+    ergo::Slice s; // F8_E4M3 [N, K/16]
+    float s2[3] = {1.0f, 1.0f, 1.0f};
+    uint32_t split1 = 0xFFFFFFFFu;
+    uint32_t split2 = 0xFFFFFFFFu;
+};
+
+struct DFlash2LayerWeights {
+    ergo::Slice input_layernorm;          // [2304] BF16
+    ergo::Slice post_attention_layernorm; // [2304] BF16
+    ergo::Slice attn_conv_base;           // [2, 2, 2304] BF16
+    ergo::Slice attn_conv_proj;           // [576, 2304] BF16
+    ergo::Slice mlp_conv_base;            // [2, 2, 2304] BF16
+    ergo::Slice mlp_conv_proj;            // [576, 2304] BF16
+    ergo::Slice q_norm;                   // [128] BF16
+    ergo::Slice k_norm;                   // [128] BF16
+    NVFP4Mat qkv;                         // stacked [q:4096 | k:1024 | v:1024], K=2304 (split1=4096, split2=5120)
+    NVFP4Mat o_proj;                      // [2304, 4096]
+    NVFP4Mat gu;                          // stacked [gate:6912 | up:6912], K=2304 (split1=6912)
+    NVFP4Mat down_proj;                   // [2304, 6912]
+};
+
+struct DFlash2Weights {
+    bool loaded = false;
+    bool has_shortlist = false;
+    uint32_t shortlist_n = 0;
+    NVFP4Mat fc;                          // [2304, 9216]
+    ergo::Slice hidden_norm;              // [2304] BF16
+    ergo::Slice norm;                     // [2304] BF16
+    DFlash2LayerWeights layers[DF2_LAYERS];
+    NVFP4Mat hid_proj;                    // [256, 2304]
+    NVFP4Mat pred_cb;                     // [201024, 256]
+    NVFP4Mat succ_cb;                     // [201024, 256]
+    ergo::Slice shortlist_ids;            // [32768] U32
+    ergo::Slice shortlist_bf16;           // [32768, 2304] BF16 (gathered from target unembed)
+    Q4Mat q4_shortlist;                   // [32768, 2304] Q4_G64 (42.5 MiB!)
+};
+
 class ModelWeights {
 public:
     MMContext* ctx = nullptr;
@@ -204,6 +261,7 @@ public:
 
     LayerWeights layers[N_PHYS_LAYERS];
     DSparkWeights dspark;
+    DFlash2Weights dflash2;
 
     bool load(MMContext* c, const std::string& model_dir, bool load_dspark, MMPipeline* first_touch_pso,
               MMPipeline* q4_quant_pso) {
@@ -372,10 +430,133 @@ public:
         // Slice unembed to unpadded vocab (200058 rows x 2304 BF16)
         unembed = alloc_copy(*weight_arena, "model.llm.unembed.weight", (size_t)VOCAB * H * 2ull);
 
-        // 3. Bundled DSpark (mtp.safetensors)
+        // 3. Drafter Selection: Native NVFP4 DFlash2 (auto-detected) or Bundled DSpark (mtp.safetensors)
+        std::string drafter_pref = "auto";
+        if (const char* e = std::getenv("INK_DRAFTER")) drafter_pref = e;
+        std::string df2_dir;
+        if (load_dspark && drafter_pref != "dspark" && drafter_pref != "none" && drafter_pref != "off") {
+            auto try_dir = [&](const std::string& d) -> bool {
+                if (d.empty() || d == "none" || d == "off") return false;
+                std::string sf = d + "/model.safetensors";
+                if (::access(sf.c_str(), R_OK) == 0) { df2_dir = d; return true; }
+                return false;
+            };
+            const char* env_dir = std::getenv("INK_DFLASH2_DIR");
+            if (env_dir && env_dir[0] != '\0') {
+                try_dir(env_dir);
+            } else {
+                if (!try_dir(model_dir + "/dflash2")) {
+                    const char* home = std::getenv("HOME");
+                    if (home) try_dir(std::string(home) + "/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2");
+                }
+            }
+        }
+
+        ergo::SafetensorsIndex df2_idx;
+        bool has_df2 = !df2_dir.empty() && df2_idx.parse_shard_header(df2_dir + "/model.safetensors");
+        if (has_df2) {
+            auto dreq = [&](const std::string& name) -> const ergo::TensorInfo& {
+                auto it = df2_idx.tensors.find(name);
+                if (it == df2_idx.tensors.end()) {
+                    fprintf(stderr, "[weights] FATAL: missing dflash2 tensor %s\n", name.c_str());
+                    std::abort();
+                }
+                return it->second;
+            };
+            auto dalloc_copy = [&](const std::string& name) -> ergo::Slice {
+                const auto& ti = dreq(name);
+                auto sl = weight_arena->alloc(ti.nbytes);
+                jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr});
+                return sl;
+            };
+            auto dalloc_stack = [&](const std::vector<std::string>& names) -> ergo::Slice {
+                size_t total = 0;
+                for (const auto& n : names) total += dreq(n).nbytes;
+                auto sl = weight_arena->alloc(total);
+                size_t off = 0;
+                for (const auto& n : names) {
+                    const auto& ti = dreq(n);
+                    jobs.push_back({ti.file_path, ti.file_offset, ti.nbytes, (uint8_t*)sl.cpu_ptr + off});
+                    off += ti.nbytes;
+                }
+                return sl;
+            };
+            auto read_f32_scalar = [&](const std::string& name) -> float {
+                const auto& ti = dreq(name);
+                float val = 1.0f;
+                int fd = ::open(ti.file_path.c_str(), O_RDONLY);
+                if (fd >= 0) { ::pread(fd, &val, sizeof(float), (off_t)ti.file_offset); ::close(fd); }
+                return val;
+            };
+            auto load_nv = [&](const std::string& base) -> NVFP4Mat {
+                NVFP4Mat m;
+                m.w = dalloc_copy(base + ".weight");
+                m.s = dalloc_copy(base + ".weight_scale");
+                m.s2[0] = read_f32_scalar(base + ".weight_scale_2");
+                return m;
+            };
+
+            dflash2.fc          = load_nv("fc");
+            dflash2.hidden_norm = dalloc_copy("hidden_norm.weight");
+            dflash2.norm        = dalloc_copy("norm.weight");
+            for (uint32_t dl = 0; dl < DF2_LAYERS; ++dl) {
+                std::string p = "layers." + std::to_string(dl) + ".";
+                auto& lw = dflash2.layers[dl];
+                lw.input_layernorm          = dalloc_copy(p + "input_layernorm.weight");
+                lw.post_attention_layernorm = dalloc_copy(p + "post_attention_layernorm.weight");
+                lw.attn_conv_base           = dalloc_copy(p + "attention_conv.base_kernel");
+                lw.attn_conv_proj           = dalloc_copy(p + "attention_conv.kernel_projection.weight");
+                lw.mlp_conv_base            = dalloc_copy(p + "mlp_conv.base_kernel");
+                lw.mlp_conv_proj            = dalloc_copy(p + "mlp_conv.kernel_projection.weight");
+                lw.q_norm                   = dalloc_copy(p + "self_attn.q_norm.weight");
+                lw.k_norm                   = dalloc_copy(p + "self_attn.k_norm.weight");
+
+                lw.qkv.w = dalloc_stack({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"});
+                lw.qkv.s = dalloc_stack({p + "self_attn.q_proj.weight_scale", p + "self_attn.k_proj.weight_scale", p + "self_attn.v_proj.weight_scale"});
+                lw.qkv.s2[0] = read_f32_scalar(p + "self_attn.q_proj.weight_scale_2");
+                lw.qkv.s2[1] = read_f32_scalar(p + "self_attn.k_proj.weight_scale_2");
+                lw.qkv.s2[2] = read_f32_scalar(p + "self_attn.v_proj.weight_scale_2");
+                lw.qkv.split1 = 4096u;
+                lw.qkv.split2 = 5120u;
+
+                lw.o_proj = load_nv(p + "self_attn.o_proj");
+
+                lw.gu.w = dalloc_stack({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+                lw.gu.s = dalloc_stack({p + "mlp.gate_proj.weight_scale", p + "mlp.up_proj.weight_scale"});
+                lw.gu.s2[0] = read_f32_scalar(p + "mlp.gate_proj.weight_scale_2");
+                lw.gu.s2[1] = read_f32_scalar(p + "mlp.up_proj.weight_scale_2");
+                lw.gu.split1 = DF2_INTER;
+                lw.gu.split2 = 0xFFFFFFFFu;
+
+                lw.down_proj = load_nv(p + "mlp.down_proj");
+            }
+            dflash2.hid_proj = load_nv("candidate_selector.hidden_projection");
+            dflash2.pred_cb.w = dalloc_copy("candidate_selector.predecessor_codebook");
+            dflash2.pred_cb.s = dalloc_copy("candidate_selector.predecessor_codebook_scale");
+            dflash2.pred_cb.s2[0] = read_f32_scalar("candidate_selector.predecessor_codebook_scale_2");
+            dflash2.succ_cb.w = dalloc_copy("candidate_selector.successor_codebook");
+            dflash2.succ_cb.s = dalloc_copy("candidate_selector.successor_codebook_scale");
+            dflash2.succ_cb.s2[0] = read_f32_scalar("candidate_selector.successor_codebook_scale_2");
+
+            std::string sl_path = df2_dir + "/df2-vocab-32k.u32";
+            if (::access(sl_path.c_str(), R_OK) == 0) {
+                dflash2.shortlist_n = DF2_SHORTLIST;
+                dflash2.has_shortlist = true;
+                dflash2.shortlist_ids  = weight_arena->alloc((size_t)DF2_SHORTLIST * sizeof(uint32_t));
+                dflash2.shortlist_bf16 = weight_arena->alloc((size_t)DF2_SHORTLIST * H * 2ull);
+                dflash2.q4_shortlist.w = weight_arena->alloc((size_t)DF2_SHORTLIST * (H / 8u) * sizeof(uint32_t));
+                dflash2.q4_shortlist.s = weight_arena->alloc((size_t)DF2_SHORTLIST * (H / 64u) * 2ull);
+                dflash2.q4_shortlist.b = weight_arena->alloc((size_t)DF2_SHORTLIST * (H / 64u) * 2ull);
+                jobs.push_back({sl_path, 0ull, (size_t)DF2_SHORTLIST * sizeof(uint32_t), (uint8_t*)dflash2.shortlist_ids.cpu_ptr});
+            }
+            dflash2.loaded = true;
+        }
+
+        // Bundled DSpark (mtp.safetensors) — loaded only when DFlash2 is not active!
         ergo::SafetensorsIndex mtp_idx;
         std::string mtp_path = model_dir + "/mtp.safetensors";
-        bool has_mtp = load_dspark && (::access(mtp_path.c_str(), R_OK) == 0) && mtp_idx.parse_shard_header(mtp_path);
+        bool has_mtp = load_dspark && !has_df2 && (drafter_pref != "none" && drafter_pref != "off")
+                    && (::access(mtp_path.c_str(), R_OK) == 0) && mtp_idx.parse_shard_header(mtp_path);
         std::vector<uint16_t> fuse_w_host;
         std::vector<uint16_t> hidden_out_w_host;
         std::vector<uint16_t> hidden_out_b_host;
@@ -698,13 +879,44 @@ public:
             }
         }
 
-        fprintf(stderr, "[weights] Loaded %.2f GiB weights (shared=%.2f/%.2f GiB, main=%.2f/%.2f GiB, dspark=%s)\n",
+        // 9b. Assemble DFlash2 32K shortlist unembed rows & GPU-quantize to Q4_G64 (42.5 MiB!)
+        if (dflash2.loaded && dflash2.has_shortlist) {
+            const uint32_t* ids = (const uint32_t*)dflash2.shortlist_ids.cpu_ptr;
+            const uint16_t* unemb = (const uint16_t*)unembed.cpu_ptr;
+            uint16_t* dst = (uint16_t*)dflash2.shortlist_bf16.cpu_ptr;
+            for (uint32_t i = 0; i < dflash2.shortlist_n; ++i) {
+                uint32_t tok = std::min(ids[i], VOCAB - 1u);
+                std::memcpy(dst + (size_t)i * H, unemb + (size_t)tok * H, (size_t)H * 2ull);
+            }
+            if (q4_quant_pso) {
+                mm_residency_commit(ctx);
+                struct InkQ4Params { uint32_t M, N, K, _pad; };
+                MMArgTable* at = mm_argtable_create(ctx, 8);
+                mm_cmd_begin(ctx);
+                mm_enc_begin(ctx);
+                mm_enc_set_pipeline(ctx, q4_quant_pso);
+                InkQ4Params qp{1, dflash2.shortlist_n, H, 0};
+                uint64_t pa = mm_push_constants(ctx, &qp, sizeof(qp));
+                mm_argtable_set_addr(at, 0, dflash2.shortlist_bf16.gpu_addr);
+                mm_argtable_set_addr(at, 1, dflash2.q4_shortlist.w.gpu_addr);
+                mm_argtable_set_addr(at, 2, dflash2.q4_shortlist.s.gpu_addr);
+                mm_argtable_set_addr(at, 3, dflash2.q4_shortlist.b.gpu_addr);
+                mm_argtable_set_addr(at, 4, pa);
+                mm_enc_set_argtable(ctx, at);
+                mm_enc_dispatch_tg(ctx, dflash2.shortlist_n, H / 64u, 1, 64, 1, 1);
+                mm_enc_end(ctx);
+                mm_cmd_submit_and_wait(ctx, nullptr);
+                mm_argtable_destroy(at);
+            }
+        }
+
+        fprintf(stderr, "[weights] Loaded %.2f GiB weights (shared=%.2f/%.2f GiB, main=%.2f/%.2f GiB, drafter=%s)\n",
                 (double)total_bytes / (1024.0 * 1024.0 * 1024.0),
                 (double)shared_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)shared_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)weight_arena->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 (double)weight_arena->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
-                dspark.loaded ? "ON" : "OFF");
+                dflash2.loaded ? "DFlash2-NVFP4" : (dspark.loaded ? "DSpark" : "OFF"));
         return true;
     }
 };

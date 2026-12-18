@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     const char* env_model = std::getenv("MODEL_DIR") ? std::getenv("MODEL_DIR") : std::getenv("INK2_MODEL_DIR");
     std::string model_dir = env_model ? env_model : (std::string(home) + "/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality");
     std::string metallib  = "metal/kernels_inkling2.metal";
-    bool run_parity = false, run_bench = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false;
+    bool run_parity = false, run_bench = false, run_bench_t06 = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false;
     int draft_k = 7;
     int use_q4 = 1;
     int use_q4_layers = 1;
@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--metallib") && i + 1 < argc) metallib = argv[++i];
         else if (!std::strcmp(argv[i], "--parity")) run_parity = true;
         else if (!std::strcmp(argv[i], "--bench")) run_bench = true;
+        else if (!std::strcmp(argv[i], "--bench-t06")) run_bench_t06 = true;
         else if (!std::strcmp(argv[i], "--prefill")) run_prefill = true;
         else if (!std::strcmp(argv[i], "--c4")) run_c4 = true;
         else if (!std::strcmp(argv[i], "--profile")) run_profile = true;
@@ -41,7 +42,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--bf16-dspark")) use_q4_layers = 0;
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     }
-    if (!run_parity && !run_bench && !run_prefill && !run_c4 && !run_profile && !run_sweep) {
+    if (!run_parity && !run_bench && !run_bench_t06 && !run_prefill && !run_c4 && !run_profile && !run_sweep) {
         run_parity = true;
         run_bench = true;
     }
@@ -73,6 +74,9 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) printf(" v%u=%.3f", diag0.layer_ids[i], diag0.l2[i]);
         printf("\n");
         print_top5("parity debug", eng, 0);
+        eng.reset_slot(0);
+        (void)eng.prefill(0, dbg_ids, 27, 0.0f, 1.0f, 0, true, nullptr);
+        print_top5("parity fused", eng, 0);
         printf("[parity] golden top5: (200001, 23.4444) (200006, -6.5683) (123176, -7.4334) (193754, -7.8798) (9850, -8.1158)\n");
         (void)t0;
     }
@@ -136,6 +140,86 @@ int main(int argc, char** argv) {
         printf("[bench] AR first16:");
         for (size_t i = 0; i < std::min<size_t>(16, ar_ids.size()); ++i) printf(" %u", ar_ids[i]);
         printf("\n");
+    }
+
+    if (run_bench_t06) {
+        const std::vector<uint32_t> code_prompt = {
+            200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
+            3711, 149878, 152743, 150131, 196997, 31417, 62, 97534, 7, 97534, 8, 63,
+            149890, 159490, 82, 150053, 125617, 164999, 11, 149899, 150227, 167623, 82, 11,
+            149878, 156469, 1485, 149880, 150396, 193509, 152408, 13, 151737, 150130, 13, 200010
+        };
+        constexpr float T = 0.6f, TOP_P = 0.95f;
+        constexpr uint64_t SEED = 0xCAFEBABE12345678ull;
+
+        eng.reset_slot(0); eng.set_slot_seed(0, SEED);
+        uint32_t tok = eng.prefill(0, code_prompt.data(), (uint32_t)code_prompt.size(), 0.0f, 1.0f, 0, false);
+        std::vector<uint32_t> ar_ids = {tok};
+        for (int i = 1; i < max_tokens && tok != 200006; ++i) {
+            tok = eng.decode_step_ar(0, tok, T, TOP_P, 0, false);
+            ar_ids.push_back(tok);
+        }
+
+        eng.reset_slot(0); eng.set_slot_seed(0, SEED);
+        tok = eng.prefill(0, code_prompt.data(), (uint32_t)code_prompt.size(), 0.0f, 1.0f, 0, true);
+        std::vector<uint32_t> df_ids = {tok};
+        eng.stats.reset();
+        auto td0 = std::chrono::steady_clock::now();
+        while ((int)df_ids.size() < max_tokens && tok != 200006) {
+            auto em = eng.decode_step_dspark(0, tok, T, TOP_P, 0);
+            for (uint32_t t : em) {
+                df_ids.push_back(t); tok = t;
+                if (t == 200006 || (int)df_ids.size() >= max_tokens) break;
+            }
+        }
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+        size_t cmp_n = std::min(ar_ids.size(), df_ids.size());
+        size_t fd = cmp_n;
+        for (size_t i = 0; i < cmp_n; ++i) if (ar_ids[i] != df_ids[i]) { fd = i; break; }
+        double acc = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
+        double me  = eng.stats.spec_cycles > 0 ? (double)eng.stats.tokens_emitted / eng.stats.spec_cycles : 0.0;
+        printf("[c1 T=0.6 DF2-Tree] %zu tok in %.3fs = %.2f tok/s | acc=%.1f%% mean_emit=%.2f | verify=%.2fms prop=%.2fms | Gumbel_AR_match=%zu/%zu\n",
+               df_ids.size() - 1, dt, (df_ids.size() - 1) / dt, acc, me,
+               eng.stats.total_ms / std::max<uint64_t>(1, eng.stats.spec_cycles),
+               eng.stats.dspark_prop_ms / std::max<uint64_t>(1, eng.stats.spec_cycles), fd, cmp_n);
+
+        // c4 T=0.6 Gumbel-coupled batch!
+        uint32_t toks[4] = {};
+        std::vector<uint32_t> c4_seq[4];
+        int steps = 128;
+        for (uint32_t s = 0; s < 4; ++s) {
+            eng.reset_slot(s); eng.set_slot_seed(s, SEED + s * 101ull);
+            auto pr = code_prompt; pr[12] += s;
+            toks[s] = eng.prefill(s, pr.data(), (uint32_t)pr.size(), 0.0f, 1.0f, 0, true);
+            c4_seq[s].push_back(toks[s]);
+        }
+        eng.stats.reset();
+        auto tc0 = std::chrono::steady_clock::now();
+        uint32_t em[4][8] = {}, cnt[4] = {};
+        while (true) {
+            uint32_t act_s[4], act_t[4], n_act = 0;
+            float act_tm[4], act_tp[4]; int act_tk[4];
+            for (uint32_t s = 0; s < 4; ++s) {
+                if ((int)c4_seq[s].size() < steps + 1) {
+                    act_s[n_act] = s; act_t[n_act] = toks[s];
+                    act_tm[n_act] = T; act_tp[n_act] = TOP_P; act_tk[n_act] = 0;
+                    n_act++;
+                }
+            }
+            if (n_act == 0) break;
+            eng.decode_step_dspark_batch(act_s, act_t, n_act, act_tm, act_tp, act_tk, em, cnt);
+            for (uint32_t r = 0; r < n_act; ++r) {
+                uint32_t s = act_s[r];
+                for (uint32_t j = 0; j < cnt[r]; ++j) {
+                    toks[s] = em[r][j];
+                    if ((int)c4_seq[s].size() < steps + 1) c4_seq[s].push_back(toks[s]);
+                }
+            }
+        }
+        double tc = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        double c4_acc = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
+        printf("[c4 T=0.6 DF2] %d tok in %.3fs = %.2f agg tok/s (%.2f/stream) | acc=%.1f%% | cycles=%llu\n",
+               steps * 4, tc, (steps * 4) / tc, steps / tc, c4_acc, (unsigned long long)eng.stats.spec_cycles);
     }
 
     if (run_prefill) {
