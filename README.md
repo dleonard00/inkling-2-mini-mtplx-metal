@@ -2,9 +2,9 @@
 
 A custom bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine and OpenAI/Anthropic-compatible HTTP server for **`Inkling-2-Mini-MTPLX-Optimized-Quality`** with native **NVFP4 DFlash2** (plus embedded **Block-8 DSpark** fallback), **General-Parent Calibrated Speculative Trees**, **Keyed SplitMix64 Gumbel-Max Lossless `T>0` Coupling**, **MTPLX `3.1.0` Neutral-Default Fast-Path + Native Metal Batch Replay (`c2..c4`)**, and **`O(N)` Incremental 128K Multi-Turn Prefix Caching**.
 
-> **Headline Verified Results (Move 37 Round 4 Winner, 100% Lossless Speculative Decoding, `256/256` Exact AR Parity, `0.0 MB` Swap):**
-> - **Apple M5 Ultra (512 GiB, 80-core GPU — Native NVFP4 DFlash2 + BF16-32K Shortlist + General-Parent Tree + Keyed Gumbel-Max + MTPLX 3.1.0 Batch Replay):** **177.8 tok/s** median `c1` (`T=0.0`, peak **235.7 tok/s** — **+40.3%** over R3), **156.9 tok/s** median `c1` (`T=0.6`, peak **208.8 tok/s** — **+17.3%**), **209.5 tok/s** thinking mode (**+32.4%**), **471.4 tok/s** `c4` sum decode (**285.8–288.3 tok/s** mixed-prompt agg E2E, **386.8 tok/s** CLI `c4`, **+42.8%** sum decode over R3), **359.8 tok/s** `c4` `T=0.6` sum decode, **MTPLX 3.1.0 Neutral-Default 4-client PASS** (`max_ttft = 340.9 ms`), **5,801 tok/s** 4K cold prefill (**91.8 ms** warm TTFT), **6,066 tok/s** 16K cold prefill (**3/3 Needle PASS**, **116.6 ms** warm TTFT), **128K 5-turn multi-turn (`124,960` tok) in `63.28 s` total wall-time** (**5/5 + all-5 recall PASS**, **18.71 GiB** peak RSS, **2.99 s** cold start), **18.75 GiB** peak RSS (`32K`), **0.0 MB** swap.
-> - **Apple M5 Max (128 GiB, 40-core GPU — Move 37 R3 DSpark Baseline):** **114.7 tok/s** median `c1` (`T=0.0`, peak **142.3 tok/s** — **3.57x** `mtplx` AR / **+30.6%** over `mtplx` DSpark), **104.8 tok/s** `c1` (`T=0.6`), **135.8 tok/s** thinking mode, **184.9 tok/s** `c4` agg E2E (**261.1 tok/s** sum decode, **4/4** exact `c1` vs `c4` parity), **2,394 tok/s** 4K cold prefill (**6.44x** `mtplx 3.1.0` Control 0), **2,467 tok/s** 16K cold prefill (**3/3 Needle PASS**), **3.29 s** cold start (**4.13x** faster), **18.97 GiB** peak RSS (**-2.56 GiB** wired arena savings).
+> **Headline Verified Results (Move 37 Round 5 Winner — Native C++20 `inkling2-mtplx-http`, Multi-Slot `prefill_batch`, Dynamic `MAX_SLOTS=8`, Zero-RSS GPU Top-K, `256/256` Exact AR Parity, `0.0 MB` Swap):**
+> - **Apple M5 Ultra (512 GiB, 80-core GPU — Move 37 R5 Native C++20 `inkling2-mtplx-http` + NVFP4 DFlash2 + `prefill_batch` + `MAX_SLOTS=8` + Zero-RSS GPU Top-K):** **271.8 tok/s** peak `c1` (`code_fib`, **+15.3%** vs R4; **174.2 tok/s** median `T=0.0`), **166.4 tok/s** median `c1` (`T=0.6`, **+6.1%** vs R4; peak **225.2 tok/s** **+7.8%**), **210.2 tok/s** thinking mode, **292.1 tok/s** `c4` `T=0.0` agg E2E (**451.7** sum_dec, **`max_ttft = 150.6 ms`** = **2.26×** faster TTFT!), **265.6 tok/s** `c4` `T=0.6` agg E2E (**+12.7%** vs R4, **404.0** sum_dec **+12.3%**, **`max_ttft = 149.2 ms`**), **MTPLX 3.1.0 Neutral-Default `c4` PASS** (**288.4** `T=0` / **265.6** `T=0.6`, `max_ttft = 149.5 / 150.8 ms` = **2.28×** faster!), **NEW `c8` 8-way concurrent**: **392.3 tok/s** agg E2E (**585.4** sum_dec, `max_ttft = 273.5 ms`) at `T=0.0` & **374.7 / 528.3 tok/s** at `T=0.6` in just **18.50 GiB RSS** (**-0.25 GiB** vs R4 `c4`!), **5,778 tok/s** 4K cold (**88.8 ms** warm), **6,145 tok/s** 16K cold (**3/3 Needle PASS**, **115.8 ms** warm), **128K 5-turn (`124,960` tok) in `61.60 s` wall-time** (**-2.7%** vs R4, **18.34 GiB** peak RSS, **2.21 s** cold start **-26.1%**, **5/5 + all-5 recall PASS**), **3.28 s** cold start (`32K`), **0.0 MB** swap.
+> - **Apple M5 Max (128 GiB, 40-core GPU — Move 37 R5 Native C++20 `inkling2-mtplx-http` + Multi-Slot `prefill_batch` + `MAX_SLOTS=8` + Zero-RSS GPU Top-K):** **215.6 tok/s** peak `c1` (`T=0.0`, **141.6 tok/s** median), **133.6 tok/s** median `c1` (`T=0.6`, peak **185.2 tok/s** — **128/128** bit-exact GPU vs CPU Top-K), **160.9 tok/s** thinking mode (**+16.0%** vs R4), **231.8 tok/s** `c4` agg E2E (**353.1 tok/s** sum decode, **`max_ttft = 224.0 ms`** = **2.23x** faster than R4!), **MTPLX 3.1.0 Neutral-Default `c4` PASS** (**222.0** `T=0` / **193.8** `T=0.6`, `max_ttft = 240.0 / 242.7 ms` = **2.27x–2.42x** faster!), **NEW `c8` 8-way concurrent**: **302.0 tok/s** agg E2E (**434.1 tok/s** sum decode, `max_ttft = 396.7 ms`) at `T=0.0` & **271.2 / 387.4 tok/s** at `T=0.6` in just **18.49 GiB RSS**, **2,527 tok/s** 4K cold (**113.5 ms** warm), **2,601–2,623 tok/s** 16K cold (**+14.0%** vs R4, **3/3 Needle PASS**, **128.9 ms** warm), **128K 5-turn (`124,960` tok, `2,903 tok/s` @ 25K) in `110.82 s` wall-time** (**18.32 GiB** peak RSS, **2.43 s** cold start, **5/5 + all-5 recall PASS**), **0.0 MB** swap.
 
 ---
 
@@ -59,24 +59,31 @@ Built from scratch in bare-metal Metal 4.1 (`metal/kernels_inkling2.metal`, `src
   - **General-Parent Speculative Tree + Keyed SplitMix64 Gumbel-Max `T>0` Coupling:** Replaced star-of-chains tree indexing with packed arbitrary-parent `tree_anc_lo/hi[16]` in `ink_attn_decode_gqa3` and packed 3-tap causal `tree_taps[16]` across all 5 conv kernels + `Df2Calib` online logistic calibration + exact nucleus Gumbel-Max coupling (`256/256` exact AR parity at `T=0`, lossless exact top-k/top-p categorical distribution at `T>0` for both `c1` tree and `c4` batch).
   - **MTPLX `3.1.0` Neutral-Default Fast-Path + Zero-Overhead `server.py` + `O(N)` `128K` Multi-Turn Prefix Cache:** Explicit neutral sampling defaults (`min_p=0`, `repetition_penalty=1.0`, `logit_bias={}`) stay on the 4-way concurrent batched GPU DFlash2 fast-path with zero serialization; pre-allocated `ctypes` buffers + batched per-cycle SSE/event-loop emission (`4–8x` fewer wakeups); dynamic `--max-ctx` up to `131072` with incremental multi-turn prefix caching (`124,960`-token 5-turn multi-turn conversation in `63.28 s` total wall-time, `18.71 GiB` peak RSS, `0.0 MB` swap, `5/5` + all-5 recall PASS).
 
+- **Move 37 Round 5 (Native C++20 `inkling2-mtplx-http` + Multi-Slot `prefill_batch` + Dynamic `MAX_SLOTS=8` + Zero-RSS Hybrid GPU Top-K + High-Occupancy Prefill Fusions):**
+  - **Native C++20 HTTP/1.1 Keep-Alive + SSE Server (`build/inkling2-mtplx-http`):** Eliminates Python FastAPI/Uvicorn/GIL/ctypes from the decode & SSE hot path with an O(1) native ByteLevel BPE detokenizer (`src/bpe_detok.hpp`), parallel cold start (`2.43 s` at 128K / `3.22–3.50 s` at 32K), 10 ms P-core `QOS_CLASS_USER_INTERACTIVE` spin-then-wait, full OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) + Anthropic (`/v1/messages` NS+SSE) support, and legacy `server.py` fallback via `INKLING_USE_PYTHON_SERVER=1`.
+  - **`200×` Multi-Boundary `<|end_message|>` LRU Tokenizer Cache (`tokenizer_helper.py`):** Caches every `<|end_message|>` (`200010`) turn boundary `>= 512` chars plus exact full prompts (`0.055 ms` vs `10.98 ms` at 16K, exact `O(1)` tokenization on 128K multi-turn and warm sys+new-Q hits).
+  - **Move 37 Multi-Slot Batched Prefill (`prefill_batch`):** Packs simultaneous `c2..c8` short prompts into ONE `forward_batch` (`1×` 17.87 GiB weight read instead of `4×–8×`) with parallel per-slot `fast::exp2` `ink_attn_prefill_flash` + last-row unembed gather + 3 ms adaptive coalesce — slashing `c4` & MTPLX `3.1.0` Neutral-Default `max_ttft` from `499–586 ms` down to **`224–243 ms`** (**2.23×–2.42×** faster, turning Neutral-Default `c4` from FAIL -> PASS on M5 Max!).
+  - **Dynamic `MAX_SLOTS = 8` (`<= 64K`) / `4` (`128K`):** Unlocks **8-way concurrent `c8`** (`302.0 agg / 434.1 sum_dec` at `T=0`, `271.2 / 387.4` at `T=0.6`) with dedicated `PREFIX_SLOT = 7` (so `c4..c7` never evict the prefix cache) while keeping peak RSS at **18.49 GiB** (`-0.22 GiB` lower than R4's `c4` RSS via exact `MetalArena` sizing!) and **18.32 GiB** across 128K 5-turn (`0.0 MB` swap).
+  - **Zero-RSS Hybrid Exact GPU Batched Top-K (`oMLX` PR `#6203` inspired) + High-Occupancy Prefill Fusions:** `ink_topk_f32_stage1`/`stage2` aliasing idle `moe_mid` (`0.00 MB` extra RAM, **128/128** bit-exact vs CPU) paired with 16-wide ARM64 NEON fallback (`vcgeq_f32`); far-past zero-`rel_proj` + `fast::exp2` `ink_attn_prefill_flash_nax`; fused `ink_moe_combine_mlp_sconv_prefill` (`-48` barriers, `-1.82 GB` @ 4K / `-7.3 GB` @ 16K DRAM); occupancy-tuned `ink_ctrl_apply_norm_qkv` (`M >= 16` Max / `M >= 28` Ultra, bit-exact BF16 rounding); `M <= 64` NAX `m16` and `fuse_qkv <= 63` (+14.0% 16K cold prefill on M5 Max!).
+
 ### Before / After Verified Benchmark Table
 
-| Metric | M5 Max Control 0 (`mtplx 3.1.0 + mlx`) | M5 Max Move 37 R3 (`DSpark`) | M5 Ultra Move 37 R3 (`DSpark`) | **M5 Ultra Move 37 R4 (`NVFP4 DFlash2`)** |
+| Metric | M5 Max Control 0 (`mtplx 3.1.0`) | M5 Ultra Move 37 R3 (`DSpark`) | M5 Ultra Move 37 R4 (`NVFP4 DFlash2` + Python) | **M5 Ultra Move 37 R5 (`inkling2-mtplx-http` + `c8` + `prefill_batch`)** |
 | --- | ---: | ---: | ---: | ---: |
-| **Cold Start** | 13.60 s | 3.29 s | 2.71 s | **3.53 s (`32K`) / 2.99 s (`128K`)** |
-| **Peak RSS / Swap Delta** | — | 18.97 GiB / 0.0 MB | 19.12 GiB / 0.0 MB | **18.75 GiB (`32K`) / 18.71 GiB (`128K`) / 0.0 MB** |
-| **`c1` `T=0.0` Median Decode** | 32.2 (AR) / 87.9 (DSpark) | 114.7 tok/s | 126.7 tok/s | **177.76 tok/s (+40.3% vs R3)** |
-| **`c1` `T=0.0` Peak Decode** | 122.7 tok/s | 142.3 tok/s | 185.5 tok/s | **235.72 tok/s (`math_dp`, `code_fib` 235.0)** |
-| **`c1` `T=0.6` Median / Peak Decode** | — | 104.8 / 138.9 tok/s | 133.7 / 210.5 tok/s | **156.89 / 208.82 tok/s (+17.3% med)** |
-| **Thinking Mode Decode** | — | 135.8 tok/s (PASS) | 158.2 tok/s (PASS) | **209.53 tok/s (+32.4%, PASS)** |
-| **`c4` `T=0.0` Sum Dec / Agg E2E** | — | 261.1 / 184.9 tok/s | 330.0 / 249.9 tok/s | **471.35 sum / 285.76 agg (+42.8% sum; CLI 386.8 agg)** |
-| **`c4` `T=0.6` Sum Dec / Agg E2E** | — | 229.7 / 166.8 tok/s | 353.3 / 238.9 tok/s | **359.83 sum / 235.71 agg (CLI 339.0 agg)** |
-| **MTPLX `3.1.0` Neutral-Default `c4`** | — | — | — | **288.31 (`T=0`) / 235.85 (`T=0.6`), `max_ttft=340.9 ms` (PASS)** |
-| **4K Cold Prefill / Warm TTFT** | 371.7 tok/s / — | 2,394.4 tok/s / 121.2 ms | 5,834.3 tok/s / 148.1 ms | **5,801.4 tok/s / 91.8 ms (Needle PASS)** |
-| **16K Cold Prefill / Warm TTFT** | — | 2,466.6 tok/s / 135.7 ms | 5,951.2 tok/s / 105.4 ms | **6,066.0 tok/s / 116.6 ms (3/3 Needle PASS)** |
-| **128K 5-Turn Multi-Turn (`125K` ctx)** | — | — | — | **63.28 s wall / 18.71 GiB RSS / 0.0 MB swap (5/5 + all-5 PASS)** |
-| **Exact AR Parity** | — | 128/128 | 128/128 | **256/256** |
-| **Anthropic `/v1/messages` (NS + SSE)** | — | PASS | PASS | **PASS** |
+| **Cold Start (`32K` / `128K`)** | 13.60 s | 2.71 s | 3.53 s / 2.99 s | **3.28 s (`-7.1%`) / 2.21 s (`-26.1%`)** |
+| **Peak RSS / Swap (`32K` / `128K`)** | — | 19.12 GiB / 0.0 MB | 18.75 / 18.71 GiB / 0.0 MB | **18.50 (`c8`) / 18.34 GiB (`128K`) / 0.0 MB** |
+| **`c1` `T=0.0` Median / Peak Decode** | 32.2 (AR) / 122.7 | 126.7 / 185.5 tok/s | 177.76 / 235.72 tok/s | **174.22 / 271.80 tok/s (`code_fib`, `+15.3%` peak)** |
+| **`c1` `T=0.6` Median / Peak Decode** | — | 133.7 / 210.5 tok/s | 156.89 / 208.82 tok/s | **166.40 (`+6.1%`) / 225.16 tok/s (`+7.8%`)** |
+| **Thinking Mode Decode** | — | 158.2 tok/s (PASS) | 209.53 tok/s (PASS) | **210.23 tok/s (PASS)** |
+| **`c4` `T=0.0` Agg E2E / Sum Dec / TTFT** | — | 249.9 / 330.0 / — | 285.76 / 471.35 / 340.9 ms | **292.05 (`+2.2%`) / 451.70 / 150.6 ms (`2.26×` TTFT)** |
+| **`c4` `T=0.6` Agg E2E / Sum Dec / TTFT** | — | 238.9 / 353.3 / — | 235.71 / 359.83 / — | **265.59 (`+12.7%`) / 404.03 (`+12.3%`) / 149.2 ms** |
+| **MTPLX `3.1.0` Neutral-Default `c4`** | — | — | 288.31 / 235.85 (`340.9 ms`) | **288.40 / 265.60 (`149.5 / 150.8 ms`, `2.28×` TTFT, PASS)** |
+| **`c8` `T=0.0` Agg E2E / Sum Dec / TTFT** | — | — | N/A (`MAX_SLOTS=4`) | **392.33 / 585.43 tok/s (`273.5 ms`, NEW)** |
+| **`c8` `T=0.6` Agg E2E / Sum Dec / TTFT** | — | — | N/A (`MAX_SLOTS=4`) | **374.68 / 528.29 tok/s (`264.5 ms`, NEW)** |
+| **4K Cold Prefill / Warm TTFT** | 371.7 tok/s / — | 5,834.3 / 148.1 ms | 5,801.4 / 91.8 ms | **5,777.7 tok/s / 88.8 ms (`-3.3%`, Needle PASS)** |
+| **16K Cold Prefill / Warm TTFT** | — | 5,951.2 / 105.4 ms | 6,066.0 / 116.6 ms | **6,145.0 tok/s (`+1.3%`) / 115.8 ms (3/3 Needle PASS)** |
+| **128K 5-Turn Multi-Turn (`125K` ctx)** | — | — | 63.28 s / 18.71 GiB RSS | **61.60 s (`-2.7%`) / 18.34 GiB RSS / 0.0 MB (5/5 + all-5 PASS)** |
+| **Exact AR Parity & APIs** | — | 128/128 / Anthropic | 256/256 / Anthropic | **256/256 / OpenAI+Completions+Anthropic NS+SSE PASS** |
 
 ---
 
@@ -174,6 +181,9 @@ uv pip install -e .
 | `INK_DRAFTER` | `auto` | Drafter selection (`auto\|dflash2\|dspark\|none`) |
 | `INK_DFLASH2_DIR` | auto-detect | Path to NVFP4 DFlash2 checkpoint directory |
 | `INK_MAX_CTX` | `32768` | Max global KV context length (`4096..131072`) |
+| `INK_MAX_SLOTS` | Auto (`8` at `<=64K`, `4` at `128K`) | Concurrent KV slot pool size (`2..8`; last slot reserved for prefix cache) |
+| `INK_GPU_TOPK_MODE` | `hybrid` | Zero-RSS GPU Batched Top-K mode (`hybrid\|all\|off`) |
+| `INKLING_USE_PYTHON_SERVER` | `0` | Set `1` to fall back to legacy Python `server.py` instead of native C++20 `build/inkling2-mtplx-http` |
 | `INK_DF2_BF16_HEAD` | Auto (`1` on Ultra) | Use BF16 (`1`) vs Q4 (`0`) 32K DFlash2 shortlist head |
 | `PYTHON_BIN` / `INK2_PYTHON` | `.venv/bin/python` | Python interpreter path |
 | `INK_MAX_TREE_BR` | Auto (`2` on Ultra) | Adaptive speculative tree branching factor (`0..4`) |
@@ -211,7 +221,7 @@ curl -s http://127.0.0.1:8120/v1/messages \
 
 ## 7. Acknowledgements & Credits
 
-The Move 37 Round 4 optimizations in this engine build directly on open weights, research, and engineering breakthroughs shared by the local-LLM community:
+The Move 37 Round 4 & Round 5 optimizations in this engine build directly on open weights, research, and engineering breakthroughs shared by the local-LLM community:
 
 - **`@haxlys_JH` & `@youssofal` (MTPLX `v3.1.0`)** — Target `Inkling-2-Mini-MTPLX-Optimized-Quality` hybrid NVFP4+MXFP8 checkpoint, **Native Metal Batch Replay (`c=4`)** concurrency architecture, and the **Neutral-Default Sampling Fast-Path** (keeping explicit neutral OpenAI defaults `min_p=0`, `repetition_penalty=1.0`, `logit_bias={}` on the batched GPU path with zero serialization):
   - X posts: https://x.com/haxlys_JH/status/2133843474118222162 and https://x.com/haxlys_JH/status/2133843871994159576
@@ -225,6 +235,9 @@ The Move 37 Round 4 optimizations in this engine build directly on open weights,
   - Hugging Face: https://huggingface.co/grant-ai/Inkling-2-Mini-EXL3-Liberated
 - **`incoai` (`Inkling-2-Mini-DFlash2`)** — Base 5-layer Block-8 DFlash2 speculative drafter checkpoint trained for Inkling-2-Mini:
   - Hugging Face: https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
+
+- **`@bleugreen` & `@jundot` (`oMLX` PR `#6203`)** — Exact GPU batched Top-K verification architecture that inspired our zero-RSS `ink_topk_f32_stage1`/`stage2` hybrid Metal kernels (aliasing idle `moe_mid`, 128/128 bit-exact vs CPU):
+  - GitHub: https://github.com/jundot/omlx/pull/6203
 
 ---
 

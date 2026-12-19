@@ -5,8 +5,10 @@ CXXFLAGS    = -O3 -std=c++20 -arch arm64 -DACCELERATE_NEW_LAPACK -I native -I sr
 OBJCXXFLAGS = -O3 -std=c++20 -fobjc-arc -arch arm64 -I native
 LDFLAGS     = -lpthread -framework Metal -framework Foundation -framework Accelerate
 
-all: build/libinkling2_mini_metal.dylib build/inkling2-mini-test
+all: build/libinkling2_mini_metal.dylib build/inkling2-mini-test build/inkling2-mtplx-http
 dylib: build/libinkling2_mini_metal.dylib
+test: build/inkling2-mini-test
+http: build/inkling2-mtplx-http
 
 build:
 	mkdir -p build
@@ -24,6 +26,12 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 	$(CXX) $(CXXFLAGS) -c src/test_main.cpp -o $@
 
 build/inkling2-mini-test: build/test_main.o build/metal_bridge.o
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+	$(CXX) $(CXXFLAGS) -c src/http_server.cpp -o $@
+
+build/inkling2-mtplx-http: build/http_server.o build/metal_bridge.o
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
 
 clean:

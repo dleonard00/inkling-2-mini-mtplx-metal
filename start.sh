@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control script for Inkling-2-Mini-MTPLX Bare-Metal Metal 4.1 + NAX + Block-8 DSpark Engine (Single-Mac).
+# Control script for Inkling-2-Mini-MTPLX Bare-Metal Metal 4.1 + NAX + DFlash2/DSpark Engine (Single-Mac).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,12 +12,24 @@ if [[ -n "${MODEL_DIR:-}" ]]; then
   MODEL_DIR="$MODEL_DIR"
 elif [[ -n "${INK2_MODEL_DIR:-}" ]]; then
   MODEL_DIR="$INK2_MODEL_DIR"
+elif [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
+  MODEL_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality"
 elif [[ -d "$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
   MODEL_DIR="$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality"
 else
   MODEL_DIR="$HOME/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"
 fi
+
+if [[ -z "${INK_DFLASH2_DIR:-}" ]]; then
+  if [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2" ]]; then
+    export INK_DFLASH2_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2"
+  elif [[ -d "$HOME/apps/ai/models/dflash2/Inkling-2-Mini-dflash2" ]]; then
+    export INK_DFLASH2_DIR="$HOME/apps/ai/models/dflash2/Inkling-2-Mini-dflash2"
+  fi
+fi
+
 DRAFT_K="${DRAFT_K:-${INK2_DRAFT_K:-7}}"
+USE_PY="${INKLING_USE_PYTHON_SERVER:-0}"
 EXTRA_ARGS=()
 
 if [[ -n "${PYTHON_BIN:-}" ]]; then
@@ -46,16 +58,21 @@ Options:
   --port PORT             Bind port (default: $PORT)
   --model-dir PATH        Target model weights directory (default: $MODEL_DIR)
   --model-id NAME         Served OpenAI/Anthropic model ID (default: $MODEL_ID)
-  --draft-k K             DSpark draft horizon K (default: $DRAFT_K)
-  --no-dspark             Disable DSpark speculative decoding (pure AR)
+  --draft-k K             Speculative draft horizon K (default: $DRAFT_K)
+  --max-ctx N             Max global KV context length (4096..131072)
+  --drafter MODE          Drafter mode: auto|dflash2|dspark|none
+  --dflash2-dir PATH      NVFP4 DFlash2 checkpoint directory
+  --no-dspark             Disable speculative decoding (pure AR)
   --bf16-head             Keep DSpark draft head in BF16 instead of Q4
+  --q4-df2-head           Use Q4-32K shortlist head for DFlash2 instead of BF16-32K
   --no-bayes-pruner       Disable Bayes-optimal verify-depth pruner
   --q4-markov             Use Q4 Markov head instead of exact Q8
   -h, --help              Show this help message
 
 Environment variables:
   MODEL_DIR / INK2_MODEL_DIR, HOST / INK2_HOST, PORT / INK2_PORT, MODEL_ID / INK2_MODEL_ID,
-  DRAFT_K / INK2_DRAFT_K, PYTHON_BIN / INK2_PYTHON,
+  DRAFT_K / INK2_DRAFT_K, PYTHON_BIN / INK2_PYTHON, INKLING_USE_PYTHON_SERVER=0|1,
+  INK_DFLASH2_DIR, INK_MAX_CTX, INK_MAX_SLOTS, INK_GPU_TOPK_MODE=hybrid|all|off,
   INK_MAX_TREE_BR, INK_MAX_TREE_B, INK_C4_MAX_M, INK_TREE_PENALTY_MS
 EOF
 }
@@ -70,7 +87,7 @@ while [[ $# -gt 0 ]]; do
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --draft-k) DRAFT_K="$2"; shift 2 ;;
-    --max-ctx|--drafter|--dflash2-dir|--max-tree-br|--max-tree-b|--c4-max-m)
+    --max-ctx|--drafter|--dflash2-dir|--max-tree-br|--max-tree-b|--c4-max-m|--tree-penalty-ms)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --no-dspark|--bf16-head|--q4-df2-head|--no-bayes-pruner|--q4-markov)
       EXTRA_ARGS+=("$1"); shift ;;
@@ -88,9 +105,16 @@ PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
 ensure_built() {
-  if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
-    echo "Building libinkling2_mini_metal.dylib..."
-    make -j4 dylib
+  if [[ "$USE_PY" == "1" ]]; then
+    if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
+      echo "Building libinkling2_mini_metal.dylib..."
+      make -j4 dylib
+    fi
+  else
+    if [[ ! -x "$DIR/build/inkling2-mtplx-http" ]]; then
+      echo "Building inkling2-mtplx-http..."
+      make -j4 http
+    fi
   fi
 }
 
@@ -98,24 +122,47 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 
 cmd_run() {
   ensure_built
-  exec "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --model-id "$MODEL_ID" \
-    --draft-k "$DRAFT_K" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  if [[ "$USE_PY" == "1" ]]; then
+    exec "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --draft-k "$DRAFT_K" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  else
+    exec "$DIR/build/inkling2-mtplx-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --draft-k "$DRAFT_K" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  fi
 }
 
 cmd_start() {
   if url_ready; then echo "inkling2-mini-mtplx-metal already running at ${URL}"; return 0; fi
   ensure_built
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --model-id "$MODEL_ID" \
-    --draft-k "$DRAFT_K" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "$USE_PY" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --draft-k "$DRAFT_K" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$DIR/build/inkling2-mtplx-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-id "$MODEL_ID" \
+      --draft-k "$DRAFT_K" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 240); do
     if url_ready; then echo "inkling2-mini-mtplx-metal ready at ${URL}"; return 0; fi
