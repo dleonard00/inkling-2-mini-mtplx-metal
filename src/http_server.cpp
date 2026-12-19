@@ -346,7 +346,7 @@ struct InklingTokenState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    uint32_t toks[8] = {};
+    uint32_t toks[32] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
