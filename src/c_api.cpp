@@ -48,6 +48,11 @@ const char* ink2_get_drafter_name(void* handle) {
     return static_cast<ink2::Inkling2Engine*>(handle)->drafter_name();
 }
 
+uint32_t ink2_get_max_slots(void* handle) {
+    if (!handle) return 0;
+    return static_cast<ink2::Inkling2Engine*>(handle)->n_slots;
+}
+
 uint32_t ink2_get_max_ctx(void* handle) {
     if (!handle) return 0;
     return static_cast<ink2::Inkling2Engine*>(handle)->max_global_ctx;
