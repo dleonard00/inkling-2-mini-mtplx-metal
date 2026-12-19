@@ -87,9 +87,9 @@ while [[ $# -gt 0 ]]; do
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --draft-k) DRAFT_K="$2"; shift 2 ;;
-    --max-ctx|--drafter|--dflash2-dir|--max-tree-br|--max-tree-b|--c4-max-m|--tree-penalty-ms)
+    --max-ctx|--drafter|--dflash2-dir|--max-tree-br|--max-tree-b|--c4-max-m|--c8-max-m|--tree-penalty-ms)
       EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --no-dspark|--bf16-head|--q4-df2-head|--no-bayes-pruner|--q4-markov)
+    --no-dspark|--bf16-head|--q4-df2-head|--no-bayes-pruner|--q4-markov|--no-ngram)
       EXTRA_ARGS+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -104,16 +104,25 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
+METALLIB_PATH="$DIR/build/inkling2_mtplx.metallib"
 ensure_built() {
+  if [[ ! -f "$DIR/build/inkling2_mtplx.metallib" ]]; then
+    if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+      echo "Building inkling2_mtplx.metallib..."
+      make -j8 metallib
+    else
+      METALLIB_PATH="$DIR/metal/kernels_inkling2.metal"
+    fi
+  fi
   if [[ "$USE_PY" == "1" ]]; then
     if [[ ! -f "$DIR/build/libinkling2_mini_metal.dylib" ]]; then
       echo "Building libinkling2_mini_metal.dylib..."
-      make -j4 dylib
+      make -j8 dylib
     fi
   else
     if [[ ! -x "$DIR/build/inkling2-mtplx-http" ]]; then
       echo "Building inkling2-mtplx-http..."
-      make -j4 http
+      make -j8 http
     fi
   fi
 }
@@ -135,6 +144,8 @@ cmd_run() {
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \
       --draft-k "$DRAFT_K" \
+      --metallib "$METALLIB_PATH" \
+      --metallib "$METALLIB_PATH" \
       --repo-dir "$DIR" \
       --python "$PYTHON_BIN" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
@@ -145,7 +156,7 @@ cmd_start() {
   if url_ready; then echo "inkling2-mini-mtplx-metal already running at ${URL}"; return 0; fi
   ensure_built
   if [[ "$USE_PY" == "1" ]]; then
-    nohup "$PYTHON_BIN" "$DIR/server.py" \
+    nohup caffeinate -dims "$PYTHON_BIN" "$DIR/server.py" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \
@@ -153,7 +164,7 @@ cmd_start() {
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$DIR/build/inkling2-mtplx-http" \
+    nohup caffeinate -dims "$DIR/build/inkling2-mtplx-http" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \

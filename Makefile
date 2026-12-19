@@ -9,6 +9,13 @@ all: build/libinkling2_mini_metal.dylib build/inkling2-mini-test build/inkling2-
 dylib: build/libinkling2_mini_metal.dylib
 test: build/inkling2-mini-test
 http: build/inkling2-mtplx-http
+metallib: build/inkling2_mtplx.metallib
+
+build/inkling2_mtplx.air: metal/kernels_inkling2.metal | build
+	xcrun -sdk macosx metal -std=metal4.0 -O3 -ffast-math -c $< -o $@
+
+build/inkling2_mtplx.metallib: build/inkling2_mtplx.air
+	xcrun -sdk macosx metallib $< -o $@
 
 build:
 	mkdir -p build

@@ -408,6 +408,8 @@ public:
     std::condition_variable pend_cv;
     std::deque<std::shared_ptr<GenRequest>> pending;
     std::atomic<bool> stop_flag{false};
+    std::atomic<uint32_t> inflight_tok{0};
+    std::atomic<uint32_t> open_conns{0};
 
     std::map<uint32_t, ActiveSlot> active;
     std::vector<uint32_t> prefix_tokens;
@@ -429,6 +431,16 @@ public:
         stop_flag.store(true);
         pend_cv.notify_all();
         if (worker_thread.joinable()) worker_thread.join();
+    }
+
+    void begin_tokenize() { inflight_tok.fetch_add(1u, std::memory_order_acq_rel); }
+    void end_tokenize() {
+        if (inflight_tok.fetch_sub(1u, std::memory_order_acq_rel) == 1u) pend_cv.notify_one();
+    }
+    void on_conn_open()  { open_conns.fetch_add(1u, std::memory_order_acq_rel); }
+    void on_conn_close() {
+        open_conns.fetch_sub(1u, std::memory_order_acq_rel);
+        pend_cv.notify_one();
     }
 
     void submit(const std::shared_ptr<GenRequest>& req) {
@@ -532,21 +544,23 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Brief 3 ms adaptive coalesce when idle & first prompt is short (<=512 tok):
-                // Coalesces simultaneous c4/c8 bursts into ONE prefill_batch (1x weight read instead of 4x-8x)!
-                if (active.empty() && pending.size() == 1 && pending.front()->prompt_ids.size() <= 512u) {
-                    lk.unlock();
-                    auto c_t0 = std::chrono::steady_clock::now();
-                    while (!stop_flag.load()) {
-                        {
-                            std::lock_guard<std::mutex> clk(pend_mu);
-                            if (pending.size() >= 4u) break;
-                        }
-                        if (std::chrono::steady_clock::now() - c_t0 >= std::chrono::milliseconds(3)) break;
-                        std::this_thread::sleep_for(std::chrono::microseconds(150));
+                // Move 37 R6: Zero-penalty TokGuard burst coalescing (0.00 ms on c1; packs ALL c2..c8 simultaneous bursts into ONE prefill_batch!)
+                uint32_t free_cnt = max_active - (uint32_t)active.size();
+                uint32_t oc = open_conns.load(std::memory_order_acquire);
+                uint32_t target_bat = std::min(free_cnt, std::max(oc, 1u));
+                if (pending.size() < free_cnt &&
+                    (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                    while (!stop_flag.load() && pending.size() < free_cnt) {
+                        uint32_t itok = inflight_tok.load(std::memory_order_acquire);
+                        uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
+                        uint32_t cur_tgt = std::min(free_cnt, std::max(cur_oc, 1u));
+                        if (itok == 0u && pending.size() >= cur_tgt) break;
+                        if (pend_cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
                     }
-                    lk.lock();
                 }
+                if (stop_flag.load()) return;
 
                 uint32_t avail = max_active - (uint32_t)active.size();
                 uint32_t sum_toks = 0u;
@@ -1066,7 +1080,16 @@ static std::string format_tool_calls_json(const std::vector<std::string>& raw_ca
     return out;
 }
 
+struct TokGuard {
+    NativeEngineWorker* w;
+    bool active = true;
+    explicit TokGuard(NativeEngineWorker* wk) : w(wk) { w->begin_tokenize(); }
+    void done() { if (active) { active = false; w->end_tokenize(); } }
+    ~TokGuard() { done(); }
+};
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
+    TokGuard tg(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1081,6 +1104,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     greq->seed = pp.seed;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tg.done();
 
     std::string req_id = gen_hex_id("chatcmpl-", 16);
     long long created = (long long)time(nullptr);
@@ -1227,6 +1251,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
+    TokGuard tg(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1241,6 +1266,7 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     greq->seed = pp.seed;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tg.done();
 
     std::string req_id = gen_hex_id("cmpl-", 16);
     long long created = (long long)time(nullptr);
@@ -1329,6 +1355,7 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
+    TokGuard tg(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -1343,6 +1370,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     greq->seed = pp.seed;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tg.done();
 
     std::string msg_id = gen_hex_id("msg_", 16);
     std::string esc_model = json_escape(pp.model.empty() ? sc->model_id : pp.model);
@@ -1468,6 +1496,8 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
 }
 
 static void handle_client(int fd, ServerCtx* sc) {
+    sc->worker->on_conn_open();
+    struct ConnGuard { NativeEngineWorker* w; ~ConnGuard() { w->on_conn_close(); } } cg{sc->worker};
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     std::string rbuf;
@@ -1556,6 +1586,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-tree-br") setenv("INK_MAX_TREE_BR", next().c_str(), 1);
         else if (a == "--max-tree-b") setenv("INK_MAX_TREE_B", next().c_str(), 1);
         else if (a == "--c4-max-m") setenv("INK_C4_MAX_M", next().c_str(), 1);
+        else if (a == "--c8-max-m") setenv("INK_C8_MAX_M", next().c_str(), 1);
+        else if (a == "--no-ngram") setenv("INK_NGRAM", "0", 1);
         else if (a == "--tree-penalty-ms") setenv("INK_TREE_PENALTY_MS", next().c_str(), 1);
     }
 
