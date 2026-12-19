@@ -145,7 +145,6 @@ cmd_run() {
       --model-id "$MODEL_ID" \
       --draft-k "$DRAFT_K" \
       --metallib "$METALLIB_PATH" \
-      --metallib "$METALLIB_PATH" \
       --repo-dir "$DIR" \
       --python "$PYTHON_BIN" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
@@ -169,6 +168,7 @@ cmd_start() {
       --model-dir "$MODEL_DIR" \
       --model-id "$MODEL_ID" \
       --draft-k "$DRAFT_K" \
+      --metallib "$METALLIB_PATH" \
       --repo-dir "$DIR" \
       --python "$PYTHON_BIN" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
