@@ -18,16 +18,19 @@ END_MSG_STR = "<|end_message|>"
 def main():
     model_dir = Path(sys.argv[1])
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
-    # Three bounded LRU caches:
-    # 1) prefix_cache: rendered prefix ending at <|end_message|> -> token IDs (verified 100% BPE-additive!)
-    # 2) full_cache:   exact rendered prompt -> token IDs (0.05 ms on exact repeats / neutral-default c4!)
-    # 3) lcp_cache:    recent long prompts (>=2048 chars) with self-verified 1-token overlap LCP reuse (36x faster tail edits!)
+    # Four bounded LRU caches (2-level turn + \n\n paragraph BPE prefix LRU + exact + LCP):
+    # 1) full_cache:   exact rendered prompt -> token IDs (0.05 ms on exact repeats / neutral-default c4!)
+    # 2) prefix_cache: Level-1 rendered prefix ending at <|end_message|> -> token IDs (100% BPE-additive!)
+    # 3) para_cache:   Level-2 rendered prefix ending at \n\n -> (prefix_ids, anchor_tok_id, anchor_char_start) (1-tok self-verified!)
+    # 4) lcp_cache:    recent long prompts (>=2048 chars) with self-verified 1-token overlap LCP reuse (fallback for mid-paragraph tail edits!)
     prefix_cache = OrderedDict()
+    para_cache = OrderedDict()
     full_cache = OrderedDict()
-    lcp_cache = []  # list of (rendered_str, ids, offsets) max 4 entries
+    lcp_cache = []  # list of (rendered_str, ids, offsets) max 8 entries
     MAX_PREFIX_CACHE = 32
-    MAX_FULL_CACHE = 64
-    MAX_LCP_CACHE = 4
+    MAX_PARA_CACHE = 64
+    MAX_FULL_CACHE = 128
+    MAX_LCP_CACHE = 8
 
     def encode_fast(rendered: str):
         hit = full_cache.get(rendered)
@@ -50,6 +53,24 @@ def main():
                     ids = pids + sids
                     break
                 pos = rendered.rfind(END_MSG_STR, 0, pos)
+
+        # Level-2: \n\n paragraph-boundary BPE prefix LRU (O(1) dict hit with 1-token self-verification!)
+        if ids is None and len(rendered) >= 512 and para_cache:
+            pos = rendered.rfind("\n\n")
+            checked = 0
+            while pos >= 512 and checked < 16:
+                cut = pos + 2
+                pref = rendered[:cut]
+                entry = para_cache.get(pref)
+                if entry is not None:
+                    para_cache.move_to_end(pref)
+                    pids, anchor_id, anchor_c0 = entry
+                    tail_ids = tok.encode(rendered[anchor_c0:], add_special_tokens=False)
+                    if tail_ids and tail_ids[0] == anchor_id:
+                        ids = pids + tail_ids
+                        break
+                pos = rendered.rfind("\n\n", 0, pos)
+                checked += 1
 
         # Self-verifying 1-token-overlap LCP prefix cache for long mid-turn / tail-edit prompts (>=2048 chars)
         if ids is None and len(rendered) >= 2048 and lcp_cache:
@@ -93,15 +114,38 @@ def main():
                     tidx -= 1
 
         if ids is None:
-            if len(rendered) >= 2048:
+            if len(rendered) >= 1024:
                 try:
                     enc = tok(rendered, add_special_tokens=False, return_offsets_mapping=True)
                     ids = enc["input_ids"]
                     offs = enc["offset_mapping"]
                     if len(ids) == len(offs):
-                        lcp_cache.append((rendered, ids, offs))
-                        if len(lcp_cache) > MAX_LCP_CACHE:
-                            lcp_cache.pop(0)
+                        if len(rendered) >= 2048:
+                            lcp_cache.append((rendered, ids, offs))
+                            if len(lcp_cache) > MAX_LCP_CACHE:
+                                lcp_cache.pop(0)
+                        # Populate Level-2 \n\n paragraph-boundary LRU (last 8 boundaries >= 512 chars)
+                        ppos = rendered.rfind("\n\n")
+                        p_added = 0
+                        while ppos >= 512 and p_added < 8:
+                            cut = ppos + 2
+                            pref = rendered[:cut]
+                            if pref not in para_cache:
+                                # Binary search token whose end <= cut - 1
+                                lo_i, hi_i = 0, len(offs)
+                                while lo_i < hi_i:
+                                    mid = (lo_i + hi_i) // 2
+                                    if offs[mid][1] <= cut:
+                                        lo_i = mid + 1
+                                    else:
+                                        hi_i = mid
+                                tidx = lo_i - 1
+                                if tidx >= 4 and offs[tidx][1] == cut and offs[tidx][0] < cut:
+                                    para_cache[pref] = (ids[:tidx], ids[tidx], offs[tidx][0])
+                                    if len(para_cache) > MAX_PARA_CACHE:
+                                        para_cache.popitem(last=False)
+                            p_added += 1
+                            ppos = rendered.rfind("\n\n", 0, ppos)
                 except Exception:
                     ids = tok.encode(rendered, add_special_tokens=False)
             else:
@@ -162,6 +206,7 @@ def main():
                     "top_p": float(body.get("top_p", 1.0) or 1.0),
                     "top_k": int(body.get("top_k", 0) or 0),
                     "seed": body.get("seed"),
+                    "had_seed": (body.get("seed") is not None),
                     "stop": stop,
                     "model": body.get("model") or "",
                 }
@@ -243,6 +288,7 @@ def main():
                 "top_p": float(body.get("top_p", 1.0) or 1.0),
                 "top_k": int(body.get("top_k", 0) or 0),
                 "seed": body.get("seed"),
+                "had_seed": (body.get("seed") is not None),
                 "stop": stop,
                 "model": body.get("model") or "",
             }

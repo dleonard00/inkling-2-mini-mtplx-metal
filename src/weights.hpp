@@ -36,7 +36,7 @@ static constexpr uint32_t HD = 128;
 static constexpr uint32_t D_REL = 16;
 static constexpr uint32_t REL_EXT = 1024;
 static constexpr uint32_t SWA_WIN = 1024;
-static constexpr uint32_t SWA_RING = 5120; // >= MAX_M(4096) + SWA_WIN(1024) -> collision-free 4K prefill!
+static constexpr uint32_t SWA_RING = 5248; // >= MAX_M(4224) + SWA_WIN(1024), multiple of 128 -> zero-split 4K HTTP prefill!
 static constexpr uint32_t N_EXPERTS = 128;
 static constexpr uint32_t TOP_K = 8;
 static constexpr uint32_t INTER = 1152;

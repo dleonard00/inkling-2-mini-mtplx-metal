@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     const char* env_model = std::getenv("MODEL_DIR") ? std::getenv("MODEL_DIR") : std::getenv("INK2_MODEL_DIR");
     std::string model_dir = env_model ? env_model : (std::string(home) + "/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality");
     std::string metallib  = "metal/kernels_inkling2.metal";
-    bool run_parity = false, run_bench = false, run_bench_t06 = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false;
+    bool run_parity = false, run_bench = false, run_bench_t06 = false, run_prefill = false, run_c4 = false, run_profile = false, run_sweep = false, run_c64 = false, run_pf_all = false, run_prof_r10 = false;
     int draft_k = 7;
     int use_q4 = 1;
     int use_q4_layers = 1;
@@ -37,12 +37,15 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--c4")) run_c4 = true;
         else if (!std::strcmp(argv[i], "--profile")) run_profile = true;
         else if (!std::strcmp(argv[i], "--sweep-k")) run_sweep = true;
+        else if (!std::strcmp(argv[i], "--bench-c64")) run_c64 = true;
+        else if (!std::strcmp(argv[i], "--bench-pf")) run_pf_all = true;
+        else if (!std::strcmp(argv[i], "--profile-r10")) run_prof_r10 = true;
         else if (!std::strcmp(argv[i], "--draft-k") && i + 1 < argc) draft_k = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--bf16-head")) use_q4 = 0;
         else if (!std::strcmp(argv[i], "--bf16-dspark")) use_q4_layers = 0;
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     }
-    if (!run_parity && !run_bench && !run_bench_t06 && !run_prefill && !run_c4 && !run_profile && !run_sweep) {
+    if (!run_parity && !run_bench && !run_bench_t06 && !run_prefill && !run_c4 && !run_profile && !run_sweep && !run_c64 && !run_pf_all && !run_prof_r10) {
         run_parity = true;
         run_bench = true;
     }
@@ -58,6 +61,9 @@ int main(int argc, char** argv) {
 
     if (run_profile) {
         eng.profile_breakdown();
+    }
+    if (run_prof_r10) {
+        eng.profile_r10();
     }
 
     // 1. Exact golden logit parity check vs mtplx 3.1.0 Control 0
@@ -234,6 +240,116 @@ int main(int argc, char** argv) {
                tp, 4096.0 / tp, p4ids[0], p4vals[0], p4ids[1], p4vals[1], p4ids[2], p4vals[2]);
     }
 
+    if (run_pf_all) {
+        for (uint32_t plen : {4096u, 8192u, 16384u}) {
+            std::vector<uint32_t> pt(plen);
+            for (uint32_t i = 0; i < plen; ++i) pt[i] = 1000u + (i * 37u) % 50000u;
+            eng.reset_slot(0);
+            auto tp0 = std::chrono::steady_clock::now();
+            (void)eng.prefill(0, pt.data(), plen, 0.0f, 1.0f, 0, true);
+            double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+            uint32_t pids[5]; float pvals[5]; eng.get_top5(0, pids, pvals);
+            printf("[Prefill %5u] %.3fs = %7.1f tok/s | top3=(%u,%.2f) (%u,%.2f) (%u,%.2f)\n",
+                   plen, tp, (double)plen / tp, pids[0], pvals[0], pids[1], pvals[1], pids[2], pvals[2]);
+        }
+    }
+
+    if (run_c64) {
+        const std::vector<uint32_t> base_prompt = {
+            200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
+            3711, 149878, 152743, 150131, 196997, 31417, 62, 97534, 7, 97534, 8, 63,
+            149890, 159490, 82, 150053, 125617, 164999, 11, 149899, 150227, 167623, 82, 11,
+            149878, 156469, 1485, 149880, 150396, 193509, 152408, 13, 151737, 150130, 13, 200010
+        };
+        auto bench_conc = [&](uint32_t nc, float temp, bool use_spec, int steps, std::vector<std::vector<uint32_t>>* out_seqs = nullptr) {
+            if (nc > eng.n_slots) return;
+            std::vector<uint32_t> sids(nc), toks(nc), lens(nc);
+            std::vector<std::vector<uint32_t>> prs(nc), seqs(nc);
+            std::vector<const uint32_t*> ptrs(nc);
+            std::vector<float> temps(nc, temp), topps(nc, temp > 0.0f ? 0.95f : 1.0f);
+            std::vector<int> topks(nc, 0);
+            for (uint32_t s = 0; s < nc; ++s) {
+                eng.reset_slot(s);
+                eng.set_slot_seed(s, 0xCAFEBABE1000ull + s * 101ull);
+                prs[s] = base_prompt;
+                prs[s][12] += (s % 16u);
+                prs[s][14] += (s / 16u) * 7u;
+                sids[s] = s;
+                ptrs[s] = prs[s].data();
+                lens[s] = (uint32_t)prs[s].size();
+            }
+            eng.prefill_batch(sids.data(), ptrs.data(), lens.data(), nc, temps.data(), topps.data(), topks.data(), use_spec, toks.data());
+            for (uint32_t s = 0; s < nc; ++s) seqs[s].push_back(toks[s]);
+            std::vector<uint32_t> gen_cnt(nc, 0u);
+            eng.stats.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            uint32_t em[ink2::Inkling2Engine::MAX_SLOTS][8] = {}, cnt[ink2::Inkling2Engine::MAX_SLOTS] = {};
+            uint32_t out_ar[ink2::Inkling2Engine::MAX_SLOTS] = {};
+            while (true) {
+                uint32_t act_s[ink2::Inkling2Engine::MAX_SLOTS], act_t[ink2::Inkling2Engine::MAX_SLOTS], n_act = 0u;
+                float act_tm[ink2::Inkling2Engine::MAX_SLOTS], act_tp[ink2::Inkling2Engine::MAX_SLOTS];
+                int act_tk[ink2::Inkling2Engine::MAX_SLOTS];
+                for (uint32_t s = 0; s < nc; ++s) {
+                    if ((int)gen_cnt[s] < steps) {
+                        act_s[n_act] = s; act_t[n_act] = toks[s];
+                        act_tm[n_act] = temp; act_tp[n_act] = (temp > 0.0f ? 0.95f : 1.0f); act_tk[n_act] = 0;
+                        n_act++;
+                    }
+                }
+                if (n_act == 0u) break;
+                if (use_spec) {
+                    eng.decode_step_dspark_batch(act_s, act_t, n_act, act_tm, act_tp, act_tk, em, cnt);
+                    for (uint32_t r = 0; r < n_act; ++r) {
+                        uint32_t s = act_s[r];
+                        for (uint32_t j = 0; j < cnt[r]; ++j) {
+                            toks[s] = em[r][j];
+                            if ((int)gen_cnt[s] < steps) { seqs[s].push_back(toks[s]); gen_cnt[s]++; }
+                        }
+                    }
+                } else {
+                    eng.decode_step_batch(act_s, act_t, n_act, act_tm, act_tp, act_tk, out_ar);
+                    for (uint32_t r = 0; r < n_act; ++r) {
+                        uint32_t s = act_s[r];
+                        toks[s] = out_ar[r];
+                        seqs[s].push_back(toks[s]);
+                        gen_cnt[s]++;
+                    }
+                }
+            }
+            double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            uint64_t tot_toks = (uint64_t)nc * (uint64_t)steps;
+            double acc = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
+            double cyc_ms = eng.stats.spec_cycles > 0 ? (dt * 1000.0 / eng.stats.spec_cycles) : (dt * 1000.0 / std::max(1, steps));
+            double ver_ms = eng.stats.spec_cycles > 0 ? (eng.stats.total_ms / eng.stats.spec_cycles) : (eng.stats.total_ms / std::max(1, steps));
+            double prp_ms = eng.stats.spec_cycles > 0 ? (eng.stats.dspark_prop_ms / eng.stats.spec_cycles) : 0.0;
+            printf("[CLI c%-2u %-3s T=%.1f] %llu tok in %.3fs = %7.1f agg tok/s | acc=%4.1f%% cyc=%5.1fms (ver=%5.1fms prop=%4.1fms cpu=%.1fms) | cyc=%llu\n",
+                   nc, use_spec ? "DF2" : "AR", temp, (unsigned long long)tot_toks, dt,
+                   (double)tot_toks / dt, acc, cyc_ms, ver_ms, prp_ms, std::max(0.0, cyc_ms - ver_ms - prp_ms),
+                   (unsigned long long)eng.stats.spec_cycles);
+            if (out_seqs) *out_seqs = std::move(seqs);
+        };
+        bench_conc(16, 0.0f, true, 64);
+        bench_conc(32, 0.0f, true, 64);
+        std::vector<std::vector<uint32_t>> seq_df2, seq_ar;
+        bench_conc(64, 0.0f, true, 64, &seq_df2);
+        bench_conc(64, 0.6f, true, 64);
+        bench_conc(64, 0.0f, false, 64, &seq_ar);
+        if (seq_df2.size() == 64 && seq_ar.size() == 64) {
+            int exact_toks = 0, tot_chk = 0, exact_streams = 0;
+            for (uint32_t s = 0; s < 64; ++s) {
+                bool ok = (seq_df2[s].size() == seq_ar[s].size());
+                size_t n = std::min(seq_df2[s].size(), seq_ar[s].size());
+                for (size_t i = 0; i < n; ++i) {
+                    tot_chk++;
+                    if (seq_df2[s][i] == seq_ar[s][i]) exact_toks++;
+                    else ok = false;
+                }
+                if (ok) exact_streams++;
+            }
+            printf("[CLI c64 EXACT PARITY] streams=%d/64 tokens=%d/%d\n", exact_streams, exact_toks, tot_chk);
+        }
+    }
+
     if (run_c4) {
         const std::vector<uint32_t> code_prompt = {
             200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004,
@@ -302,6 +418,7 @@ int main(int argc, char** argv) {
             size_t m = std::min(ar_seq[s].size(), ds_seq[s].size());
             size_t fd = m;
             for (size_t i = 0; i < m; ++i) { if (ar_seq[s][i] != ds_seq[s][i]) { fd = i; break; } }
+            if (fd < m) printf("  [c4 diff] s=%u first_diff=%zu/%zu ar=%u ds=%u\n", s, fd, m, ar_seq[s][fd], ds_seq[s][fd]);
             match_tot += (int)fd; cmp_tot += (int)m;
         }
         double acc_r = eng.stats.draft_proposed > 0 ? 100.0 * eng.stats.draft_accepted / eng.stats.draft_proposed : 0.0;
