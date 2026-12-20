@@ -346,7 +346,7 @@ struct InklingTokenState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    uint32_t toks[32] = {};
+    uint32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -387,6 +387,7 @@ struct GenRequest {
 
 struct ActiveSlot {
     uint32_t slot_id = 0;
+    uint32_t span = 1;
     std::shared_ptr<GenRequest> req;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -400,6 +401,7 @@ public:
     static constexpr uint32_t MAX_ACTIVE_CAP = Inkling2Engine::MAX_SLOTS;
     uint32_t max_active = 8;
     uint32_t prefix_slot = 7;
+    uint32_t prefix_span = 0;
 
     Inkling2Engine* eng = nullptr;
     bool enable_dspark = true;
@@ -424,6 +426,7 @@ public:
         enable_dspark = dspark;
         max_active = std::clamp(e->n_slots, 2u, MAX_ACTIVE_CAP);
         prefix_slot = max_active - 1u;
+        prefix_span = 0u;
         worker_thread = std::thread([this]() { run(); });
     }
 
@@ -510,9 +513,38 @@ public:
         return false;
     }
 
-    int find_free_slot() const {
-        for (uint32_t s = 0; s < max_active; ++s) {
-            if (active.find(s) == active.end()) return (int)s;
+    static inline uint64_t span_mask(uint32_t base, uint32_t span) {
+        if (span == 0u || base >= 64u) return 0ull;
+        uint32_t s = std::min(span, 64u - base);
+        uint64_t m = (s >= 64u) ? ~0ull : ((1ull << s) - 1ull);
+        return m << base;
+    }
+
+    uint32_t req_span(uint32_t plen, int max_tok) const {
+        if (!eng || !eng->use_elastic_global) return 1u;
+        uint32_t tot = plen + (uint32_t)std::max(0, max_tok) + 64u;
+        uint32_t max_sp = std::max(1u, std::min(max_active, eng->max_global_ctx / Inkling2Engine::UNIT_GLOBAL_CTX));
+        return std::clamp((tot + Inkling2Engine::UNIT_GLOBAL_CTX - 1u) / Inkling2Engine::UNIT_GLOBAL_CTX, 1u, max_sp);
+    }
+
+    uint64_t active_mask() const {
+        uint64_t m = 0ull;
+        for (const auto& kv : active) m |= span_mask(kv.first, kv.second.span);
+        return m;
+    }
+
+    int find_free_span(uint32_t span, uint64_t extra_used = 0ull, bool avoid_prefix = true) const {
+        uint64_t used = active_mask() | extra_used;
+        uint64_t pm = (!prefix_tokens.empty() && prefix_span > 0u) ? span_mask(prefix_slot, prefix_span) : 0ull;
+        if (avoid_prefix && pm != 0ull) {
+            for (uint32_t s = 0u; s + span <= max_active; ++s) {
+                uint64_t sm = span_mask(s, span);
+                if (((used | pm) & sm) == 0ull) return (int)s;
+            }
+        }
+        for (uint32_t s = 0u; s + span <= max_active; ++s) {
+            uint64_t sm = span_mask(s, span);
+            if ((used & sm) == 0ull) return (int)s;
         }
         return -1;
     }
@@ -544,14 +576,14 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Move 37 R6: Zero-penalty TokGuard burst coalescing (0.00 ms on c1; packs ALL c2..c8 simultaneous bursts into ONE prefill_batch!)
-                uint32_t free_cnt = max_active - (uint32_t)active.size();
+                // Move 37 R6/R9: Zero-penalty TokGuard burst coalescing (0.00 ms on c1; packs ALL c2..c64 simultaneous bursts into ONE prefill_batch!)
+                uint32_t free_cnt = max_active - (uint32_t)__builtin_popcountll(active_mask());
                 uint32_t oc = open_conns.load(std::memory_order_acquire);
                 uint32_t target_bat = std::min(free_cnt, std::max(oc, 1u));
                 if (pending.size() < free_cnt &&
                     (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
-                        inflight_tok.load(std::memory_order_acquire) > 0u ? 28 : 4);
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 40 : 4);
                     while (!stop_flag.load() && pending.size() < free_cnt) {
                         uint32_t itok = inflight_tok.load(std::memory_order_acquire);
                         uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
@@ -562,7 +594,7 @@ public:
                 }
                 if (stop_flag.load()) return;
 
-                uint32_t avail = max_active - (uint32_t)active.size();
+                uint32_t avail = max_active - (uint32_t)__builtin_popcountll(active_mask());
                 uint32_t sum_toks = 0u;
                 while (!pending.empty() && batch.size() < avail) {
                     auto cand = pending.front();
@@ -571,15 +603,16 @@ public:
                         continue;
                     }
                     uint32_t plen = (uint32_t)cand->prompt_ids.size();
+                    uint32_t sp = req_span(plen, cand->max_tokens);
                     if (batch.empty()) {
                         pending.pop_front();
                         batch.push_back(std::move(cand));
                         sum_toks += plen;
-                        // Long prompt (>=512) needs prefix checkpointing -> process solo
-                        if (plen >= 512u) break;
+                        // Long prompt (>=512) or multi-span request -> process solo
+                        if (plen >= 512u || sp > 1u) break;
                     } else {
-                        // Only batch additional short prompts (<512 tok) keeping total <= 4096
-                        if (plen >= 512u || sum_toks + plen > Inkling2Engine::MAX_M) break;
+                        // Only batch additional short single-span prompts (<512 tok) keeping total <= 4096
+                        if (plen >= 512u || sp > 1u || sum_toks + plen > Inkling2Engine::MAX_M) break;
                         pending.pop_front();
                         batch.push_back(std::move(cand));
                         sum_toks += plen;
@@ -589,7 +622,7 @@ public:
             if (batch.empty()) break;
 
             if (batch.size() >= 2u) {
-                // Move 37 R5: Multi-Slot Batched Prefill (1x weight read for all concurrent prompts!)
+                // Move 37 R5/R9: Multi-Slot Batched Prefill (1x weight read for up to 64 concurrent prompts!)
                 uint32_t n_b = (uint32_t)batch.size();
                 uint32_t sids[MAX_ACTIVE_CAP] = {};
                 const uint32_t* ptrs[MAX_ACTIVE_CAP] = {};
@@ -600,21 +633,23 @@ public:
                 int topks[MAX_ACTIVE_CAP] = {};
                 uint32_t first_toks[MAX_ACTIVE_CAP] = {};
 
-                uint32_t reserved_mask = 0u;
+                uint64_t reserved_mask = 0ull;
+                uint64_t pmask = (!prefix_tokens.empty() && prefix_span > 0u) ? span_mask(prefix_slot, prefix_span) : 0ull;
                 for (uint32_t r = 0u; r < n_b; ++r) {
-                    uint32_t sid = 0u;
-                    for (uint32_t s = 0u; s < max_active; ++s) {
-                        if (active.find(s) == active.end() && !(reserved_mask & (1u << s))) {
-                            sid = s;
-                            reserved_mask |= (1u << s);
-                            break;
-                        }
-                    }
+                    int fsid = find_free_span(1u, reserved_mask, true);
+                    if (fsid < 0) break;
+                    uint32_t sid = (uint32_t)fsid;
+                    reserved_mask |= span_mask(sid, 1u);
                     sids[r] = sid;
-                    if (sid == prefix_slot) prefix_tokens.clear();
+                    if (pmask & span_mask(sid, 1u)) {
+                        prefix_tokens.clear();
+                        prefix_span = 0u;
+                        pmask = 0ull;
+                    }
                     const auto& pids = batch[r]->prompt_ids;
                     uint32_t plen = (uint32_t)pids.size();
-                    if (!prefix_tokens.empty() && sid != prefix_slot &&
+                    if (!prefix_tokens.empty() && prefix_span > 0u &&
+                        !(pmask & span_mask(sid, 1u)) &&
                         plen > (uint32_t)prefix_tokens.size() &&
                         std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0) {
                         cached_arr[r] = (uint32_t)prefix_tokens.size();
@@ -639,6 +674,7 @@ public:
                 for (uint32_t r = 0u; r < n_b; ++r) {
                     ActiveSlot sl;
                     sl.slot_id = sids[r];
+                    sl.span = 1u;
                     sl.req = batch[r];
                     sl.prompt_tokens = (uint32_t)batch[r]->prompt_ids.size();
                     sl.cached_tokens = cached_arr[r];
@@ -652,26 +688,32 @@ public:
                 continue;
             }
 
-            // Solo prompt path (c1 or long >=512 prompt with incremental multi-turn prefix cache)
+            // Solo prompt path (c1 or long >=512 prompt with Zero-Extra-Pass Inline Prefix Checkpoint!)
             auto req = std::move(batch[0]);
-            int free_slot = find_free_slot();
+            const auto& pids = req->prompt_ids;
+            uint32_t plen = (uint32_t)pids.size();
+            uint32_t sp = req_span(plen, req->max_tokens);
+            int free_slot = find_free_span(sp, 0ull, true);
             if (free_slot < 0) {
                 std::lock_guard<std::mutex> lk(pend_mu);
                 pending.push_front(req);
                 break;
             }
             uint32_t sid = (uint32_t)free_slot;
-            if (sid == prefix_slot) {
+            uint64_t smask = span_mask(sid, sp);
+            uint64_t pmask = (!prefix_tokens.empty() && prefix_span > 0u) ? span_mask(prefix_slot, prefix_span) : 0ull;
+            if (pmask & smask) {
                 prefix_tokens.clear();
+                prefix_span = 0u;
+                pmask = 0ull;
             }
 
-            const auto& pids = req->prompt_ids;
-            uint32_t plen = (uint32_t)pids.size();
             uint32_t cached = 0;
             const uint32_t* rem_ptr = pids.data();
             uint32_t rem_len = plen;
 
-            if (!prefix_tokens.empty() && sid != prefix_slot &&
+            if (!prefix_tokens.empty() && prefix_span > 0u &&
+                !(pmask & smask) &&
                 plen > (uint32_t)prefix_tokens.size() &&
                 std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0) {
                 cached = (uint32_t)prefix_tokens.size();
@@ -687,41 +729,49 @@ public:
                 eng->rng.seed((uint32_t)req->seed);
             }
 
-            // O(N) Incremental Multi-Turn + Turn-Boundary Prefix Cache:
-            // Saves whenever >= 512 uncached tokens are prefilled (128K multi-turn & 4K/16K warm sys+new Q!).
-            if (rem_len >= 512u && plen >= 512u && sid != prefix_slot && active.find(prefix_slot) == active.end()) {
-                uint32_t save_len = plen - 32u;
-                // Prefer exact <|end_message|> (200010) boundary inside [plen - 128 .. plen - 8] for 100% system-prompt hit!
-                uint32_t lo_scan = (plen > 128u) ? std::max(cached, plen - 128u) : cached;
+            // Move 37 R9: Zero-Extra-Pass Inline Prefix Checkpoint!
+            // Captures 48-visit conv states INLINE inside the single prefill() pass at exact turn boundary
+            // (<|end_message|><|message_user|><|content_text|> or plen-32), emits token 0 FIRST, then commits prefix!
+            uint32_t save_len = 0u;
+            uint32_t save_span = 0u;
+            uint32_t save_pbase = 0u;
+            uint32_t ckpt_local = 0u;
+            if (rem_len >= 512u && plen >= 512u) {
+                uint32_t cand_save = plen - 32u;
+                // Prefer exact <|end_message|> (200010) boundary inside [plen - 120 .. plen - 8] (keeps plen - save_len <= 120 < 128 SWA/DF2 margin!)
+                uint32_t lo_scan = (plen > 120u) ? std::max(cached, plen - 120u) : cached;
                 for (uint32_t idx = plen - 8u; idx > lo_scan; --idx) {
                     if (pids[idx - 1u] == TOK_END_MESSAGE) {
-                        save_len = idx;
+                        cand_save = idx;
+                        if (idx + 2u < plen && pids[idx] == TOK_USER && pids[idx + 1u] == TOK_CONTENT_TEXT) {
+                            cand_save = idx + 2u;
+                        }
                         break;
                     }
                 }
-                uint32_t delta_save = (save_len > cached) ? (save_len - cached) : 0u;
-                uint32_t rem_mod = delta_save % 4096u;
-                if (delta_save > 4096u && rem_mod > 0u && rem_mod <= 256u) {
-                    save_len -= rem_mod;
-                    delta_save = save_len - cached;
-                }
-                if (delta_save >= 256u) {
-                    eng->prefill(sid, pids.data() + cached, delta_save, 0.0f, 1.0f, -2, enable_dspark, nullptr);
-                    eng->copy_slot_state(sid, prefix_slot, save_len);
-                    prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
-                    rem_ptr = pids.data() + save_len;
-                    rem_len = plen - save_len;
+                uint32_t delta_save = (cand_save > cached) ? (cand_save - cached) : 0u;
+                uint32_t sp_save = req_span(cand_save, 0);
+                if (delta_save >= 256u && sp_save <= max_active) {
+                    uint32_t pbase = max_active - sp_save;
+                    uint64_t cand_pmask = span_mask(pbase, sp_save);
+                    if (((active_mask() | smask) & cand_pmask) == 0ull) {
+                        save_len   = cand_save;
+                        save_span  = sp_save;
+                        save_pbase = pbase;
+                        ckpt_local = delta_save;
+                    }
                 }
             }
 
             uint32_t first_tok = eng->prefill(
                 sid, rem_ptr, rem_len,
                 req->temperature, req->top_p, req->top_k,
-                enable_dspark, nullptr
+                enable_dspark, nullptr, ckpt_local
             );
 
             ActiveSlot sl;
             sl.slot_id = sid;
+            sl.span = sp;
             sl.req = req;
             sl.prompt_tokens = plen;
             sl.cached_tokens = cached;
@@ -729,7 +779,14 @@ public:
             sl.last_tok = first_tok;
             sl.dspark_ready = enable_dspark;
 
+            // Emit token 0 to SSE BEFORE committing prefix checkpoint -> zero TTFT tax!
             bool done_now = handle_tokens(sl, &first_tok, 1);
+            if (ckpt_local > 0u) {
+                eng->commit_prefix_checkpoint(sid, save_pbase, save_len);
+                prefix_slot = save_pbase;
+                prefix_span = save_span;
+                prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
+            }
             sync_stats();
             if (!done_now) {
                 active[sid] = std::move(sl);
