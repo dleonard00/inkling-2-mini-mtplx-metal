@@ -446,6 +446,15 @@ struct InklingTokenState {
             tool_detok.clear();
         }
     }
+
+    void finalize(std::string& out_think, std::string& out_text) {
+        flush_current(out_think, out_text);
+        if (mode == TOOL_JSON && !tool_buf.empty()) {
+            completed_tool_jsons.push_back(tool_buf);
+            tool_buf.clear();
+        }
+        mode = IDLE;
+    }
 };
 
 // ============================================================================
@@ -1348,7 +1357,67 @@ static bool check_stop_hit(const std::string& tail, const std::vector<std::strin
 }
 
 // Parse tool call JSON produced by Inkling-2: {"name":"...","args":{...}}
-static std::string format_tool_calls_json(const std::vector<std::string>& raw_calls) {
+// Also handles prefix-leaked form: func_name{"name":"func_name","args":{...}}
+static void extract_fallback_inkling_tool_calls(std::string& content, std::vector<std::string>& out_calls) {
+    if (!out_calls.empty() || content.empty()) return;
+    size_t pos = 0;
+    std::string cleaned;
+    bool found_any = false;
+    while (pos < content.size()) {
+        size_t lb = content.find("{\"name\"", pos);
+        if (lb == std::string::npos) {
+            cleaned.append(content, pos, std::string::npos);
+            break;
+        }
+        int depth = 0;
+        bool in_s = false;
+        size_t end = lb;
+        while (end < content.size()) {
+            char c = content[end++];
+            if (in_s) {
+                if (c == '\\' && end < content.size()) ++end;
+                else if (c == '"') in_s = false;
+            } else {
+                if (c == '"') in_s = true;
+                else if (c == '{') ++depth;
+                else if (c == '}' && --depth == 0) break;
+            }
+        }
+        if (depth != 0) {
+            cleaned.append(content, pos, std::string::npos);
+            break;
+        }
+        std::string obj = content.substr(lb, end - lb);
+        if (obj.find("\"args\"") == std::string::npos && obj.find("\"arguments\"") == std::string::npos) {
+            cleaned.append(content, pos, end - pos);
+            pos = end;
+            continue;
+        }
+        // Check if immediately preceded by tool name identifier (e.g. get_weather{"name":"get_weather",...})
+        size_t cut_start = lb;
+        std::string fn_name;
+        size_t np = obj.find("\"name\"");
+        if (np != std::string::npos) {
+            size_t col = obj.find(':', np);
+            if (col != std::string::npos) {
+                size_t p = col + 1;
+                BpeDetokenizer::skip_ws(obj, p);
+                BpeDetokenizer::parse_json_string(obj, p, fn_name);
+            }
+        }
+        if (!fn_name.empty() && lb >= pos + fn_name.size() &&
+            content.compare(lb - fn_name.size(), fn_name.size(), fn_name) == 0) {
+            cut_start = lb - fn_name.size();
+        }
+        cleaned.append(content, pos, cut_start - pos);
+        out_calls.push_back(std::move(obj));
+        found_any = true;
+        pos = end;
+    }
+    if (found_any) content = std::move(cleaned);
+}
+
+static std::string format_tool_calls_json(const std::vector<std::string>& raw_calls, bool is_stream = false) {
     std::string out = "[";
     for (size_t i = 0; i < raw_calls.size(); ++i) {
         if (i > 0) out.push_back(',');
@@ -1365,6 +1434,7 @@ static std::string format_tool_calls_json(const std::vector<std::string>& raw_ca
             }
         }
         size_t ap = rc.find("\"args\"");
+        if (ap == std::string::npos) ap = rc.find("\"arguments\"");
         if (ap != std::string::npos) {
             size_t col = rc.find(':', ap);
             if (col != std::string::npos) {
@@ -1389,7 +1459,9 @@ static std::string format_tool_calls_json(const std::vector<std::string>& raw_ca
                 }
             }
         }
-        out.append("{\"id\":\"").append(gen_hex_id("call_", 12))
+        out.append("{");
+        if (is_stream) out.append("\"index\":").append(std::to_string(i)).append(",");
+        out.append("\"id\":\"").append(gen_hex_id("call_", 12))
            .append("\",\"type\":\"function\",\"function\":{\"name\":\"")
            .append(json_escape(name)).append("\",\"arguments\":\"")
            .append(json_escape(args)).append("\"}}");
@@ -1488,7 +1560,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
             } else {
                 finish_reason = ev.finish_length ? "length" : "stop";
                 std::string dt, dc;
-                tstate.flush_current(dt, dc);
+                tstate.finalize(dt, dc);
                 if (!dt.empty() || !dc.empty()) {
                     std::string f = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                         std::to_string(created) + ",\"model\":\"" + esc_model + "\",\"choices\":[{\"index\":0,\"delta\":{";
@@ -1506,7 +1578,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
             std::string tc_chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                 std::to_string(created) + ",\"model\":\"" + esc_model +
                 "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" +
-                format_tool_calls_json(tstate.completed_tool_jsons) + "},\"finish_reason\":null}]}\n\n";
+                format_tool_calls_json(tstate.completed_tool_jsons, true) + "},\"finish_reason\":null}]}\n\n";
             if (!send_chunk(fd, tc_chunk)) return false;
         }
         std::string fin;
@@ -1545,10 +1617,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
             if (hit_stop) { finish_reason = "stop"; break; }
         } else {
             finish_reason = ev.finish_length ? "length" : "stop";
-            tstate.flush_current(reasoning_acc, content_acc);
+            tstate.finalize(reasoning_acc, content_acc);
             break;
         }
     }
+    extract_fallback_inkling_tool_calls(content_acc, tstate.completed_tool_jsons);
     if (!tstate.completed_tool_jsons.empty()) finish_reason = "tool_calls";
     std::string body;
     body.reserve(content_acc.size() + reasoning_acc.size() + 512);

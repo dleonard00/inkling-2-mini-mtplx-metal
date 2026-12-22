@@ -15,6 +15,46 @@ from transformers import AutoTokenizer
 END_MSG_STR = "<|end_message|>"
 
 
+def _canonicalize_messages(messages):
+    out = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        nm = dict(m)
+        if nm.get("content") is None:
+            nm["content"] = ""
+        tcs = nm.get("tool_calls")
+        if isinstance(tcs, list):
+            new_tcs = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                ntc = dict(tc)
+                fn = ntc.get("function")
+                if isinstance(fn, dict):
+                    nfn = dict(fn)
+                    args = nfn.get("arguments")
+                    if isinstance(args, str):
+                        s = args.strip()
+                        if not s:
+                            nfn["arguments"] = {}
+                        else:
+                            try:
+                                parsed = json.loads(s)
+                                nfn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                            except Exception:
+                                nfn["arguments"] = {"raw": args}
+                    elif args is None:
+                        nfn["arguments"] = {}
+                    elif not isinstance(args, dict):
+                        nfn["arguments"] = {"value": args}
+                    ntc["function"] = nfn
+                new_tcs.append(ntc)
+            nm["tool_calls"] = new_tcs
+        out.append(nm)
+    return out
+
+
 def main():
     model_dir = Path(sys.argv[1])
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
@@ -258,12 +298,14 @@ def main():
                 if isinstance(stop, str):
                     stop = [stop]
             else:
-                messages = body.get("messages", [])
+                messages = _canonicalize_messages(body.get("messages", []))
                 if not messages:
                     raise ValueError("messages required")
                 ctk = body.get("chat_template_kwargs") or {}
                 eff = body.get("reasoning_effort", ctk.get("reasoning_effort", "none"))
                 if body.get("enable_thinking") is False or ctk.get("enable_thinking") is False:
+                    eff = "none"
+                elif isinstance(body.get("thinking"), dict) and body["thinking"].get("type") == "disabled":
                     eff = "none"
                 elif (body.get("enable_thinking") is True or ctk.get("enable_thinking") is True) and eff == "none":
                     eff = "medium"

@@ -16,6 +16,10 @@ elif [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimize
   MODEL_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality"
 elif [[ -d "$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
   MODEL_DIR="$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality"
+elif [[ -d "/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
+  MODEL_DIR="/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality"
+elif [[ -d "/Users/Shared/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
+  MODEL_DIR="/Users/Shared/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality"
 else
   MODEL_DIR="$HOME/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"
 fi
@@ -25,6 +29,10 @@ if [[ -z "${INK_DFLASH2_DIR:-}" ]]; then
     export INK_DFLASH2_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2"
   elif [[ -d "$HOME/apps/ai/models/dflash2/Inkling-2-Mini-dflash2" ]]; then
     export INK_DFLASH2_DIR="$HOME/apps/ai/models/dflash2/Inkling-2-Mini-dflash2"
+  elif [[ -d "/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2" ]]; then
+    export INK_DFLASH2_DIR="/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2"
+  elif [[ -d "/Users/Shared/ai/models/dflash2/Inkling-2-Mini-dflash2" ]]; then
+    export INK_DFLASH2_DIR="/Users/Shared/ai/models/dflash2/Inkling-2-Mini-dflash2"
   fi
 fi
 
