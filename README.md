@@ -1,5 +1,7 @@
 # inkling2-mini-mtplx-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **`Inkling-2-Mini-MTPLX-Optimized-Quality`**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the MTPLX hybrid 4-bit floating-point (`NVFP4`) and 8-bit microscaling (`MXFP8`) Mixture-of-Experts looped transformer with lossless **DFlash2** (a lightweight block-diffusion draft model) or built-in **DSpark** speculative decoding, full **128K multi-turn context caching**, and MTPLX 3.1.0 neutral-default fast-path compatibility.
 
 ## Performance at a Glance
@@ -135,4 +137,4 @@ This engine builds directly on open weights, research, and engineering shared by
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
