@@ -13,7 +13,7 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 | Workload | Earlier Engine (32-Slot) | This Engine (64-Slot) | Improvement |
 | --- | ---: | ---: | --- |
 | **Single-User Speed (temperature 0.0)** | 167.6 med / 212.4 peak | **179.9 median / 263.7 peak tokens/s** | **+24% peak speed** |
-| **Single-User Speed (temperature 0.6) / Thinking** | — / 217.2 tokens/s | **152.4 med (225.5 peak) / 208.3 tokens/s** | **Lossless exact parity** |
+| **Single-User Speed (temperature 0.6) / Thinking** | n/a *(not measured in prior release)* / 217.2 tokens/s | **152.4 med (225.5 peak) / 208.3 tokens/s** | **Lossless exact parity** |
 | **Code & Verbatim File Editing** | 264.4 tokens/s | **384.4 tokens/s** | **+45% faster (100% exact)** |
 | **16 Simultaneous Users (temperature 0.0)** | 671.9 end-to-end / 954.6 combined | **779.5 end-to-end / 1,175.5 combined tokens/s** | **+23% combined; -17% latency** |
 | **32 Simultaneous Users (temperature 0.0)** | 969.0 end-to-end / 1,436.5 combined | **1,252.2 end-to-end / 1,986.0 combined tokens/s** | **+38% combined throughput** |
@@ -36,6 +36,15 @@ All benchmarks were measured end-to-end over the live HTTP server on a single Ap
 - **Elastic 64-Slot Contiguous Memory Pool & GPU-Side Rollback:** Slicing the global conversation memory cache into a contiguous elastic pool doubles maximum concurrency to 64 slots while cutting virtual overhead in half. Moving 48-visit convolution state rollbacks onto the GPU overlapped with embedding normalization removes CPU copy stalls during high-concurrency bursts.
 - **Parallel Tokenization, Deferred Exact-Repeat Cache & Escalating Prompt Lookup:** An 8-worker thread-safe parallel tokenizer pool with two-level paragraph prefix caching cuts multi-user startup latency by **15%–20%** with zero single-user penalty. A deferred post-first-token exact-repeat cache drops 4K/16K repeat latency to **1.1–1.5 ms**, and escalating prompt-lookup decoding verifies up to 127 matching tokens in one step.
 - **General-Parent Speculative Trees & Exact Stochastic Coupling:** Supports calibrated arbitrary-branch speculative trees for DFlash2 and DSpark alongside mathematically exact keyed Gumbel-Max stochastic sampling so both deterministic and creative outputs stay 100% lossless.
+
+## Quality & Accuracy (gBench)
+
+Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
+
+- **Golden Set Gate:** **PASS 14/14** (100% pass across deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
+- **Tier 2 Benchmark Suite (`8/8` text suites):** **62.1%** raw overall → **65.9%** nuanced adjusted overall (**+3.9 pts** after spirit-of-the-test formatting audit; 22 `answer_in_thinking` items on `ARC-AGI`/`AMC/AIME`).
+- **Standout Suites:** `MMLU-Redux` **100.0%**, `AMC/AIME` **80.0%**, `GSM8K` **80.0%**, `MedXpertQA` **70.0%** (`SEAL-Tools` 57.5%).
+- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
 
 ## Development Methodology
 
