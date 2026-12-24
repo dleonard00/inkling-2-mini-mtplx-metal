@@ -4,6 +4,7 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 
 HOST="${HOST:-${INK2_HOST:-0.0.0.0}}"
 PORT="${PORT:-${INK2_PORT:-8120}}"
@@ -12,27 +13,17 @@ if [[ -n "${MODEL_DIR:-}" ]]; then
   MODEL_DIR="$MODEL_DIR"
 elif [[ -n "${INK2_MODEL_DIR:-}" ]]; then
   MODEL_DIR="$INK2_MODEL_DIR"
-elif [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
-  MODEL_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality"
-elif [[ -d "$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
-  MODEL_DIR="$HOME/apps/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality"
-elif [[ -d "/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
-  MODEL_DIR="/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-MTPLX-Optimized-Quality"
-elif [[ -d "/Users/Shared/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality" ]]; then
-  MODEL_DIR="/Users/Shared/ai/models/mtplx/Youssofal--Inkling-2-Mini-MTPLX-Optimized-Quality"
 else
   MODEL_DIR="$HOME/models/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality"
 fi
 
 if [[ -z "${INK_DFLASH2_DIR:-}" ]]; then
-  if [[ -d "$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2" ]]; then
-    export INK_DFLASH2_DIR="$HOME/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2"
-  elif [[ -d "$HOME/apps/ai/models/dflash2/Inkling-2-Mini-dflash2" ]]; then
-    export INK_DFLASH2_DIR="$HOME/apps/ai/models/dflash2/Inkling-2-Mini-dflash2"
-  elif [[ -d "/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2" ]]; then
-    export INK_DFLASH2_DIR="/Users/Shared/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2"
-  elif [[ -d "/Users/Shared/ai/models/dflash2/Inkling-2-Mini-dflash2" ]]; then
-    export INK_DFLASH2_DIR="/Users/Shared/ai/models/dflash2/Inkling-2-Mini-dflash2"
+  if [[ -n "${DRAFT_DIR:-}" && -d "$DRAFT_DIR" ]]; then
+    export INK_DFLASH2_DIR="$DRAFT_DIR"
+  elif [[ -d "$HOME/models/incoai/Inkling-2-Mini-DFlash2" ]]; then
+    export INK_DFLASH2_DIR="$HOME/models/incoai/Inkling-2-Mini-DFlash2"
+  elif [[ -d "$HOME/models/dflash2/Inkling-2-Mini-dflash2" ]]; then
+    export INK_DFLASH2_DIR="$HOME/models/dflash2/Inkling-2-Mini-dflash2"
   fi
 fi
 
@@ -160,7 +151,7 @@ cmd_run() {
 }
 
 cmd_start() {
-  if url_ready; then echo "inkling2-mini-mtplx-metal already running at ${URL}"; return 0; fi
+  if url_ready; then echo "inkling-2-mini-mtplx-metal already running at ${URL}"; return 0; fi
   ensure_built
   if [[ "$USE_PY" == "1" ]]; then
     nohup caffeinate -dims "$PYTHON_BIN" "$DIR/server.py" \
@@ -184,10 +175,10 @@ cmd_start() {
   fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 240); do
-    if url_ready; then echo "inkling2-mini-mtplx-metal ready at ${URL}"; return 0; fi
+    if url_ready; then echo "inkling-2-mini-mtplx-metal ready at ${URL}"; return 0; fi
     sleep 0.25
   done
-  echo "ERROR: inkling2-mini-mtplx-metal did not become ready on ${URL}" >&2
+  echo "ERROR: inkling-2-mini-mtplx-metal did not become ready on ${URL}" >&2
   tail -n 40 "$LOG_FILE" >&2 || true
   return 1
 }

@@ -447,7 +447,7 @@ public:
             } else {
                 if (!try_dir(model_dir + "/dflash2")) {
                     const char* home = std::getenv("HOME");
-                    if (home) try_dir(std::string(home) + "/apps/ai/models/thinking-machines/Inkling-2-Mini-EXL3-Liberated/dflash2");
+                    if (home) try_dir(std::string(home) + "/models/incoai/Inkling-2-Mini-DFlash2");
                 }
             }
         }

@@ -1,4 +1,4 @@
-# inkling2-mini-mtplx-metal
+# inkling-2-mini-mtplx-metal
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
@@ -10,7 +10,7 @@ A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming i
 
 All benchmarks were measured end-to-end over the live HTTP server on a single Apple M5 Ultra Mac Studio (512 GB unified memory) with zero swap usage:
 
-| Workload | Earlier Engine (32-Slot) | This Engine (64-Slot) | Improvement |
+| Workload | Earlier Engine (32-Slot) | `inkling-2-mini-mtplx-metal` (64-Slot) | Improvement |
 | --- | ---: | ---: | --- |
 | **Single-User Speed (temperature 0.0)** | 167.6 med / 212.4 peak | **179.9 median / 263.7 peak tokens/s** | **+24% peak speed** |
 | **Single-User Speed (temperature 0.6) / Thinking** | n/a *(not measured in prior release)* / 217.2 tokens/s | **152.4 med (225.5 peak) / 208.3 tokens/s** | **Lossless exact parity** |
@@ -132,7 +132,7 @@ curl -s http://127.0.0.1:8120/v1/messages \
 This engine builds directly on open weights, research, and engineering shared by the Apple Silicon and local-AI community:
 
 - **`@LazyLocalLLM`, `@u1tra_instinct`, and `@ashxhart`:** Bank-conflict-free padded matrix tiling and software-pipelined weight prefetching inspiring our prefill and direct-gather Mixture-of-Experts and DFlash2 kernels.
-- **`dleonard00` Sibling Bare-Metal Metal 4.1 Engines ([`inkling-2-mini-metal`](https://github.com/dleonard00/inkling-2-mini-metal), [`nemochonk-metal`](https://github.com/dleonard00/nemochonk-metal), [`qwen4-metal`](https://github.com/dleonard00/qwen4-metal), [`mimo-flash-metal`](https://github.com/dleonard00/mimo-flash-metal), [`inkling2-small-metal`](https://github.com/dleonard00/inkling2-small-metal)):** Cross-pollinated direct-gather Mixture-of-Experts, compact FlashPrefill, GPU-deferred convolution rollback, shared-memory verification attention, parallel tokenizer pools, and deferred repeat caching.
+- **`dleonard00` Sibling Bare-Metal Metal 4.1 Engines ([`inkling-2-mini-metal`](https://github.com/dleonard00/inkling-2-mini-metal), [`nemochonk-metal`](https://github.com/dleonard00/nemochonk-metal), [`qwen4-metal`](https://github.com/dleonard00/qwen4-metal), [`mimo-flash-metal`](https://github.com/dleonard00/mimo-flash-metal), [`inkling-2-small-metal`](https://github.com/dleonard00/inkling-2-small-metal)):** Cross-pollinated direct-gather Mixture-of-Experts, compact FlashPrefill, GPU-deferred convolution rollback, shared-memory verification attention, parallel tokenizer pools, and deferred repeat caching.
 - **Apoorv Saxena (`@apoorvumang`, [`apoorvumang/prompt-lookup-decoding`](https://github.com/apoorvumang/prompt-lookup-decoding)):** Prompt-lookup n-gram suffix matching behind our escalating verbatim-edit acceleration.
 - **`@haxlys_JH` & `@youssofal` (MTPLX `v3.1.0` — [X post 1](https://x.com/haxlys_JH/status/2133843474118222162), [X post 2](https://x.com/haxlys_JH/status/2133843871994159576), [`youssofal/MTPLX` v3.1.0](https://github.com/youssofal/MTPLX/releases/tag/v3.1.0), [Hugging Face checkpoint](https://huggingface.co/Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality)):** Target hybrid checkpoint, native Metal batch replay concurrency design, and neutral-default sampling fast-path recognition.
 - **`@CerebralCoding_`, `@ddalcu`, and `@ivanfioravanti` ([`@CerebralCoding_` X post 1](https://x.com/CerebralCoding_/status/2126230441187213370), [X post 2](https://x.com/CerebralCoding_/status/2126230673660723439), [`@ddalcu` X post](https://x.com/ddalcu/status/2126119551980949820), [`github.com/CerebralCoding`](https://github.com/CerebralCoding), [`ddalcu/mlx-serve v26.11.4`](https://github.com/ddalcu/mlx-serve/releases/tag/v26.11.4), [PR #1331](https://github.com/ddalcu/mlx-serve/pull/1331)):** Apple Silicon DFlash2 speculative tree benchmarks, grouped Mixture-of-Experts tuning, and far-past attention optimization.

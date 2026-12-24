@@ -1,5 +1,5 @@
 [project]
-name = "inkling2-mini-mtplx-metal"
+name = "inkling-2-mini-mtplx-metal"
 version = "1.0.0"
 description = "Bare-metal Metal 4.1 + NAX inference engine & HTTP server for Inkling-2-Mini-MTPLX-Optimized-Quality"
 requires-python = ">=3.12"

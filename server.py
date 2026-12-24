@@ -460,7 +460,7 @@ def create_app(model_dir: str, metallib_path: str, dylib_path: str, model_id: st
     async def models():
         return {
             "object": "list",
-            "data": [{"id": model_id, "object": "model", "owned_by": "inkling2-mini-mtplx-metal"}],
+            "data": [{"id": model_id, "object": "model", "owned_by": "inkling-2-mini-mtplx-metal"}],
         }
 
     @app.post("/v1/chat/completions")
