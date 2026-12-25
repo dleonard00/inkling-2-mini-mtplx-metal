@@ -8,6 +8,7 @@
 // ============================================================================
 #include "engine.hpp"
 #include "bpe_detok.hpp"
+#include "mm_sidecar_client.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -201,11 +202,13 @@ class TokenizerClient {
 public:
     static constexpr int MAX_WORKERS = 8;
     static constexpr size_t CACHE_CAP = 64;
+    static constexpr size_t CACHE_MAX_BYTES = 32ull << 20; // 32 MiB total LRU cap
     TokenizerWorker workers_[MAX_WORKERS];
     std::atomic<uint32_t> rr_{0};
     int n_workers_ = 8;
     std::mutex cache_mu_;
     std::list<std::pair<std::string, ParsedPrompt>> cache_lru_;
+    size_t cache_bytes_ = 0;
 
     ~TokenizerClient() { stop(); }
 
@@ -360,9 +363,15 @@ public:
         }
         res.ok = !res.ids.empty();
         if (res.ok && ckey.size() <= (2u << 20)) {
+            size_t entry_bytes = ckey.size() + res.ids.size() * sizeof(uint32_t);
             std::lock_guard<std::mutex> lk(cache_mu_);
+            cache_bytes_ += entry_bytes;
             cache_lru_.emplace_front(std::move(ckey), res);
-            if (cache_lru_.size() > CACHE_CAP) cache_lru_.pop_back();
+            while (cache_lru_.size() > CACHE_CAP || (cache_bytes_ > CACHE_MAX_BYTES && cache_lru_.size() > 1)) {
+                size_t back_bytes = cache_lru_.back().first.size() + cache_lru_.back().second.ids.size() * sizeof(uint32_t);
+                cache_bytes_ = (cache_bytes_ > back_bytes) ? (cache_bytes_ - back_bytes) : 0;
+                cache_lru_.pop_back();
+            }
         }
         return res;
     }
@@ -472,6 +481,9 @@ struct StreamEvent {
 
 struct GenRequest {
     std::vector<uint32_t> prompt_ids;
+    std::vector<int32_t> mm_positions;
+    std::vector<uint16_t> mm_embeds_bf16;
+    uint32_t num_mm_tokens = 0u;
     int max_tokens = 1024;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -499,11 +511,23 @@ struct GenRequest {
         q.pop_front();
         return true;
     }
+
+    // Returns 1 if an event was popped, 0 on timeout (for SSE keepalives during long prefills!)
+    int pop_event_timeout(StreamEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return 0;
+        }
+        out = q.front();
+        q.pop_front();
+        return 1;
+    }
 };
 
 struct ActiveSlot {
     uint32_t slot_id = 0;
     uint32_t span = 1;
+    uint32_t kv_limit = 0;
     std::shared_ptr<GenRequest> req;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -518,6 +542,7 @@ public:
     uint32_t max_active = 8;
     uint32_t prefix_slot = 7;
     uint32_t prefix_span = 0;
+    uint32_t prefix_cache_max = 131072u; // Cap duplicate prefix-copy cache at 128K (4 GiB max); exact-repeat works up to 1M at 0 extra RSS!
 
     Inkling2Engine* eng = nullptr;
     bool enable_dspark = true;
@@ -552,6 +577,9 @@ public:
         max_active = std::clamp(e->n_slots, 2u, MAX_ACTIVE_CAP);
         prefix_slot = max_active - 1u;
         prefix_span = 0u;
+        if (const char* epc = getenv("INK_PREFIX_CACHE_MAX"); epc && epc[0]) {
+            prefix_cache_max = (uint32_t)std::clamp(atoi(epc), 0, (int)e->max_global_ctx);
+        }
         worker_thread = std::thread([this]() { run(); });
     }
 
@@ -617,7 +645,8 @@ public:
             sl.gen_tokens++;
             sl.last_tok = t;
             ev.toks[ev.n_toks++] = t;
-            if ((int)sl.gen_tokens >= sl.req->max_tokens) {
+            if ((int)sl.gen_tokens >= sl.req->max_tokens ||
+                (sl.kv_limit > 0u && sl.prompt_tokens + sl.gen_tokens >= sl.kv_limit)) {
                 finished = true;
                 fin_len = true;
                 break;
@@ -647,9 +676,18 @@ public:
 
     uint32_t req_span(uint32_t plen, int max_tok) const {
         if (!eng || !eng->use_elastic_global) return 1u;
-        uint32_t tot = plen + (uint32_t)std::max(0, max_tok) + 64u;
-        uint32_t max_sp = std::max(1u, std::min(max_active, eng->max_global_ctx / Inkling2Engine::UNIT_GLOBAL_CTX));
-        return std::clamp((tot + Inkling2Engine::UNIT_GLOBAL_CTX - 1u) / Inkling2Engine::UNIT_GLOBAL_CTX, 1u, max_sp);
+        uint64_t tot = (uint64_t)plen + (uint64_t)std::max(0, max_tok) + 128ull;
+        uint32_t u = std::max(1024u, eng->unit_global_ctx);
+        uint32_t max_sp = std::max(1u, std::min(max_active, (eng->max_global_ctx + u - 1u) / u));
+        uint64_t sp = (tot + u - 1u) / u;
+        return (uint32_t)std::clamp<uint64_t>(sp, 1ull, (uint64_t)max_sp);
+    }
+
+    uint32_t span_kv_limit(uint32_t span) const {
+        if (!eng) return 0u;
+        if (!eng->use_elastic_global) return eng->max_global_ctx;
+        uint64_t cap = (uint64_t)span * eng->unit_global_ctx;
+        return (uint32_t)std::min<uint64_t>(cap, eng->max_global_ctx);
     }
 
     uint64_t active_mask() const {
@@ -756,15 +794,16 @@ public:
                     }
                     uint32_t plen = (uint32_t)cand->prompt_ids.size();
                     uint32_t sp = req_span(plen, cand->max_tokens);
+                    bool is_mm_cand = (cand->num_mm_tokens > 0u);
                     if (batch.empty()) {
                         pending.pop_front();
                         batch.push_back(std::move(cand));
                         sum_toks += plen;
-                        // Long prompt (>=512) or multi-span request -> process solo
-                        if (plen >= 512u || sp > 1u) break;
+                        // Long prompt (>=512), multi-span, or multimodal request -> process solo
+                        if (plen >= 512u || sp > 1u || is_mm_cand) break;
                     } else {
-                        // Only batch additional short single-span prompts (<512 tok) keeping total <= 4096
-                        if (plen >= 512u || sp > 1u || sum_toks + plen > Inkling2Engine::MAX_M) break;
+                        // Only batch additional short single-span text-only prompts (<512 tok) keeping total <= MAX_M
+                        if (plen >= 512u || sp > 1u || is_mm_cand || sum_toks + plen > Inkling2Engine::MAX_M) break;
                         pending.pop_front();
                         batch.push_back(std::move(cand));
                         sum_toks += plen;
@@ -816,6 +855,7 @@ public:
                         lens[r] = plen;
                     }
                     eng->set_slot_seed(sid, batch[r]->seed);
+                    eng->slot_kv_limit[sid] = span_kv_limit(1u);
                     if (batch[r]->temperature > 0.0f) eng->rng.seed((uint32_t)batch[r]->seed);
                     temps[r] = batch[r]->temperature;
                     topps[r] = batch[r]->top_p;
@@ -828,6 +868,7 @@ public:
                     ActiveSlot sl;
                     sl.slot_id = sids[r];
                     sl.span = 1u;
+                    sl.kv_limit = span_kv_limit(1u);
                     sl.req = batch[r];
                     sl.prompt_tokens = (uint32_t)batch[r]->prompt_ids.size();
                     sl.cached_tokens = cached_arr[r];
@@ -841,14 +882,16 @@ public:
                 continue;
             }
 
-            // Solo prompt path (c1 or long >=512 prompt with Zero-Cost Exact-Repeat Cache + Zero-Extra-Pass Inline Prefix Checkpoint!)
+            // Solo prompt path (c1, long >=512 prompt, or multimodal prompt!)
             auto req = std::move(batch[0]);
             const auto& pids = req->prompt_ids;
             uint32_t plen = (uint32_t)pids.size();
             uint32_t sp = req_span(plen, req->max_tokens);
+            const bool is_mm = (req->num_mm_tokens > 0u);
 
             // Move 37 R10: Deferred Post-TTFT Zero-Cost Exact-Repeat Cache Hit (<1.5 ms 4K/16K warm TTFT, 0.00 MiB extra KV!)
-            if (exact_valid && eng->exact_snap_valid && plen >= 512u &&
+            // Bypassed whenever req->num_mm_tokens > 0 so image placeholder IDs NEVER collide!
+            if (!is_mm && exact_valid && eng->exact_snap_valid && plen >= 512u &&
                 pids.size() == exact_tokens.size() &&
                 std::memcmp(pids.data(), exact_tokens.data(), plen * sizeof(uint32_t)) == 0 &&
                 eng->slot_pos[exact_owner_slot] < plen + (SWA_RING - SWA_WIN - 128u)) {
@@ -858,7 +901,10 @@ public:
                 if (owner_idle && (emask & pmask_cur) == 0ull) {
                     // ZERO-COPY IN-PLACE REUSE OF OWNER SLOT (0.00 ms KV copy!)
                     uint32_t sid = exact_owner_slot;
+                    uint32_t eff_span = std::max(sp, exact_owner_span);
+                    uint32_t kv_lim = span_kv_limit(eff_span);
                     eng->set_slot_seed(sid, req->seed);
+                    eng->slot_kv_limit[sid] = kv_lim;
                     if (req->temperature > 0.0f) eng->rng.seed((uint32_t)req->seed);
                     if (req->temperature <= 0.0f && req->stop_strings.empty() &&
                         exact_step1_valid && eng->exact_step1_snap_valid && !exact_step1_toks.empty() &&
@@ -868,7 +914,8 @@ public:
                         eng->restore_exact_step1_conv_only(sid, exact_step1_pos, df2_ok, pids, exact_step1_toks);
                         ActiveSlot sl;
                         sl.slot_id = sid;
-                        sl.span = std::max(sp, exact_owner_span);
+                        sl.span = eff_span;
+                        sl.kv_limit = kv_lim;
                         sl.req = req;
                         sl.prompt_tokens = plen;
                         sl.cached_tokens = plen;
@@ -888,7 +935,8 @@ public:
                     eng->hist_append(sid, &first_tok, 1u);
                     ActiveSlot sl;
                     sl.slot_id = sid;
-                    sl.span = std::max(sp, exact_owner_span);
+                    sl.span = eff_span;
+                    sl.kv_limit = kv_lim;
                     sl.req = req;
                     sl.prompt_tokens = plen;
                     sl.cached_tokens = plen;
@@ -903,10 +951,12 @@ public:
                     int free_slot_ex = find_free_span(sp, span_mask(exact_owner_slot, exact_owner_span), true);
                     if (free_slot_ex >= 0) {
                         uint32_t sid = (uint32_t)free_slot_ex;
+                        uint32_t kv_lim = span_kv_limit(sp);
                         uint64_t smask_ex = span_mask(sid, sp);
                         if (pmask_cur & smask_ex) { prefix_tokens.clear(); prefix_span = 0u; }
                         bool df2_ok = (eng->slot_pos[exact_owner_slot] < plen + 120u);
                         eng->set_slot_seed(sid, req->seed);
+                        eng->slot_kv_limit[sid] = kv_lim;
                         if (req->temperature > 0.0f) eng->rng.seed((uint32_t)req->seed);
                         uint32_t first_tok = (req->temperature <= 0.0f)
                             ? exact_first_tok
@@ -914,6 +964,7 @@ public:
                         ActiveSlot sl;
                         sl.slot_id = sid;
                         sl.span = sp;
+                        sl.kv_limit = kv_lim;
                         sl.req = req;
                         sl.prompt_tokens = plen;
                         sl.cached_tokens = plen;
@@ -923,6 +974,7 @@ public:
                         bool done_now = handle_tokens(sl, &first_tok, 1);
                         if (!done_now) {
                             eng->copy_slot_state_exact(exact_owner_slot, sid, plen, df2_ok, pids);
+                            eng->slot_kv_limit[sid] = kv_lim;
                             eng->hist_append(sid, &first_tok, 1u);
                             active[sid] = std::move(sl);
                         }
@@ -939,6 +991,7 @@ public:
                 break;
             }
             uint32_t sid = (uint32_t)free_slot;
+            uint32_t kv_lim = span_kv_limit(sp);
             uint64_t smask = span_mask(sid, sp);
             invalidate_exact_if_overlaps(smask);
             uint64_t pmask = (!prefix_tokens.empty() && prefix_span > 0u) ? span_mask(prefix_slot, prefix_span) : 0ull;
@@ -952,7 +1005,7 @@ public:
             const uint32_t* rem_ptr = pids.data();
             uint32_t rem_len = plen;
 
-            if (!prefix_tokens.empty() && prefix_span > 0u &&
+            if (!is_mm && !prefix_tokens.empty() && prefix_span > 0u &&
                 !(pmask & smask) &&
                 plen > (uint32_t)prefix_tokens.size() &&
                 std::memcmp(pids.data(), prefix_tokens.data(), prefix_tokens.size() * sizeof(uint32_t)) == 0) {
@@ -965,6 +1018,7 @@ public:
             }
 
             eng->set_slot_seed(sid, req->seed);
+            eng->slot_kv_limit[sid] = kv_lim;
             if (req->temperature > 0.0f) {
                 eng->rng.seed((uint32_t)req->seed);
             }
@@ -972,11 +1026,12 @@ public:
             // Move 37 R9: Zero-Extra-Pass Inline Prefix Checkpoint!
             // Captures 48-visit conv states INLINE inside the single prefill() pass at exact turn boundary
             // (<|end_message|><|message_user|><|content_text|> or plen-32), emits token 0 FIRST, then commits prefix!
+            // Bypassed for multimodal prompts (num_mm_tokens > 0) and capped at prefix_cache_max (128K) to keep peak RSS lean!
             uint32_t save_len = 0u;
             uint32_t save_span = 0u;
             uint32_t save_pbase = 0u;
             uint32_t ckpt_local = 0u;
-            if (rem_len >= 512u && plen >= 512u) {
+            if (!is_mm && rem_len >= 512u && plen >= 512u && plen <= prefix_cache_max) {
                 uint32_t cand_save = plen - 32u;
                 // Prefer exact <|end_message|> (200010) boundary inside [plen - 120 .. plen - 8] (keeps plen - save_len <= 120 < 128 SWA/DF2 margin!)
                 uint32_t lo_scan = (plen > 120u) ? std::max(cached, plen - 120u) : cached;
@@ -1003,15 +1058,39 @@ public:
                 }
             }
 
-            uint32_t first_tok = eng->prefill(
-                sid, rem_ptr, rem_len,
-                req->temperature, req->top_p, req->top_k,
-                enable_dspark, nullptr, ckpt_local
-            );
+            uint32_t first_tok = is_mm
+                ? eng->prefill_embeds(
+                    sid, pids.data(), plen,
+                    req->mm_positions.data(), req->mm_embeds_bf16.data(), req->num_mm_tokens,
+                    req->temperature, req->top_p, req->top_k,
+                    enable_dspark, nullptr, &req->cancelled)
+                : eng->prefill(
+                    sid, rem_ptr, rem_len,
+                    req->temperature, req->top_p, req->top_k,
+                    enable_dspark, nullptr, ckpt_local, &req->cancelled);
+
+            // Reclaim multimodal BF16 embedding host buffer immediately after prefill!
+            if (is_mm) {
+                std::vector<uint16_t>().swap(req->mm_embeds_bf16);
+                std::vector<int32_t>().swap(req->mm_positions);
+            }
+
+            if (req->cancelled.load(std::memory_order_relaxed)) {
+                StreamEvent done;
+                done.type = StreamEvent::DONE;
+                done.prompt_tokens = plen;
+                done.cached_tokens = cached;
+                done.gen_tokens = 0;
+                done.finish_length = false;
+                req->push_event(done);
+                sync_stats();
+                continue;
+            }
 
             ActiveSlot sl;
             sl.slot_id = sid;
             sl.span = sp;
+            sl.kv_limit = kv_lim;
             sl.req = req;
             sl.prompt_tokens = plen;
             sl.cached_tokens = cached;
@@ -1021,14 +1100,14 @@ public:
 
             // Emit token 0 to SSE BEFORE committing prefix/exact checkpoints -> zero TTFT tax!
             bool done_now = handle_tokens(sl, &first_tok, 1);
-            if (ckpt_local > 0u) {
+            if (!is_mm && ckpt_local > 0u) {
                 invalidate_exact_if_overlaps(span_mask(save_pbase, save_span));
                 eng->commit_prefix_checkpoint(sid, save_pbase, save_len);
                 prefix_slot = save_pbase;
                 prefix_span = save_span;
                 prefix_tokens.assign(pids.begin(), pids.begin() + save_len);
             }
-            if (plen >= 512u) {
+            if (!is_mm && plen >= 512u) {
                 eng->save_exact_snapshot(sid);
                 exact_tokens = pids;
                 exact_owner_slot = sid;
@@ -1073,6 +1152,9 @@ public:
                 auto it = active.begin();
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
+                if (sl.kv_limit > 0u && eng->slot_pos[sid] + 16u >= sl.kv_limit) {
+                    sl.dspark_ready = false;
+                }
                 bool capture_step1 = (exact_valid && !exact_step1_valid &&
                                       sid == exact_owner_slot && sl.gen_tokens == 1u &&
                                       sl.req->temperature <= 0.0f && sl.req->stop_strings.empty());
@@ -1117,6 +1199,9 @@ public:
                 bool all_dsp = enable_dspark;
                 for (auto& kv : active) {
                     if (n_act >= max_active) break;
+                    if (kv.second.kv_limit > 0u && eng->slot_pos[kv.first] + 16u >= kv.second.kv_limit) {
+                        kv.second.dspark_ready = false;
+                    }
                     sids[n_act]  = kv.first;
                     toks[n_act]  = kv.second.last_tok;
                     temps[n_act] = kv.second.req->temperature;
@@ -1163,6 +1248,7 @@ struct ServerCtx {
     NativeEngineWorker* worker = nullptr;
     BpeDetokenizer* detok = nullptr;
     TokenizerClient* tok_client = nullptr;
+    std::unique_ptr<mm_sidecar::Client> mm_client;
     std::string model_id = "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality";
     bool enable_dspark = true;
 };
@@ -1219,21 +1305,25 @@ static bool send_chunk_end(int fd) {
     return send_all(fd, "0\r\n\r\n", 5);
 }
 
+static constexpr size_t MAX_HTTP_BODY_BYTES = 256ull * 1024ull * 1024ull; // 256 MiB (>= 128 MiB for multi-image + 1M prompts!)
+
 struct HttpRequest {
     std::string method;
     std::string path;
     std::string body;
     bool keep_alive = true;
+    bool payload_too_large = false;
 };
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+    req.payload_too_large = false;
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    std::vector<char> tmp(65536);
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-        ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
         if (r <= 0) return false;
-        buf.append(tmp, (size_t)r);
-        if (buf.size() > 64 * 1024 * 1024) return false;
+        buf.append(tmp.data(), (size_t)r);
+        if (buf.size() > 256 * 1024) return false; // 256 KiB header cap
     }
     std::string hdrs = buf.substr(0, hdr_end);
     buf.erase(0, hdr_end + 4);
@@ -1282,37 +1372,52 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
         while (true) {
             size_t crlf = std::string::npos;
             while ((crlf = buf.find("\r\n")) == std::string::npos) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             size_t csz = (size_t)std::strtoull(buf.substr(0, crlf).c_str(), nullptr, 16);
             buf.erase(0, crlf + 2);
             if (csz == 0) {
                 while (buf.size() < 2) {
-                    ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                    ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                     if (r <= 0) return false;
-                    buf.append(tmp, (size_t)r);
+                    buf.append(tmp.data(), (size_t)r);
                 }
                 buf.erase(0, 2);
                 break;
             }
+            if (req.body.size() + csz > MAX_HTTP_BODY_BYTES) {
+                req.payload_too_large = true;
+                req.keep_alive = false;
+                return true;
+            }
             while (buf.size() < csz + 2) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             req.body.append(buf, 0, csz);
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
-        while (buf.size() < content_length) {
-            ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
-            if (r <= 0) return false;
-            buf.append(tmp, (size_t)r);
+        if (content_length > MAX_HTTP_BODY_BYTES) {
+            req.payload_too_large = true;
+            req.keep_alive = false;
+            return true;
         }
-        req.body.assign(buf, 0, content_length);
-        buf.erase(0, content_length);
+        req.body.reserve(content_length);
+        if (!buf.empty()) {
+            size_t take = std::min(buf.size(), content_length);
+            req.body.append(buf, 0, take);
+            buf.erase(0, take);
+        }
+        while (req.body.size() < content_length) {
+            size_t want = std::min(tmp.size(), content_length - req.body.size());
+            ssize_t r = ::recv(fd, tmp.data(), want, 0);
+            if (r <= 0) return false;
+            req.body.append(tmp.data(), (size_t)r);
+        }
     }
     return true;
 }
@@ -1325,15 +1430,19 @@ static std::string make_health_json(ServerCtx* sc) {
     uint64_t acc  = sc->worker->st_acc.load(std::memory_order_relaxed);
     uint64_t prop = sc->worker->st_prop.load(std::memory_order_relaxed);
     double pct    = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[768];
+    bool mm_up    = sc->mm_client && sc->mm_client->is_running();
+    char buf[1024];
     snprintf(buf, sizeof(buf),
         "{\"status\":\"ok\",\"model\":\"%s\",\"engine\":\"inkling-2-mini-mtplx-metal\","
-        "\"drafter\":\"%s\",\"max_ctx\":%u,\"max_slots\":%u,\"dspark\":%s,"
+        "\"drafter\":\"%s\",\"max_ctx\":%u,\"unit_global_ctx\":%u,\"pool_pos\":%u,\"max_slots\":%u,"
+        "\"dspark\":%s,\"multimodal\":true,\"inputs\":[\"text\",\"image\"],\"mm_sidecar_running\":%s,"
         "\"stats\":{\"total_ms\":%.2f,\"bank0_ms\":%.2f,\"bank1_ms\":%.2f,"
         "\"dspark_prop_ms\":%.2f,\"draft_accepted\":%llu,\"draft_proposed\":%llu,\"accept_pct\":%.2f}}",
         json_escape(sc->model_id).c_str(),
-        sc->eng->drafter_name(), sc->eng->max_global_ctx, sc->eng->n_slots,
+        sc->eng->drafter_name(), sc->eng->max_global_ctx, sc->eng->unit_global_ctx,
+        sc->eng->global_pool_pos, sc->eng->n_slots,
         sc->enable_dspark ? "true" : "false",
+        mm_up ? "true" : "false",
         tot_ms, b0_ms, b1_ms, pr_ms, (unsigned long long)acc, (unsigned long long)prop, pct);
     return std::string(buf);
 }
@@ -1480,38 +1589,162 @@ struct TokGuard {
     ~TokGuard() { done(); }
 };
 
+static bool parse_include_usage_flag(const std::string& raw_body) {
+    size_t p = raw_body.find("\"include_usage\"");
+    if (p == std::string::npos) return false;
+    p = raw_body.find(':', p + 15);
+    if (p == std::string::npos) return false;
+    ++p;
+    BpeDetokenizer::skip_ws(raw_body, p);
+    return p + 4 <= raw_body.size() && raw_body.compare(p, 4, "true") == 0;
+}
+
+static bool has_json_key(const std::string& body, const char* key) {
+    std::string needle;
+    needle.reserve(std::strlen(key) + 2);
+    needle.push_back('"');
+    needle.append(key);
+    needle.push_back('"');
+    size_t pos = 0;
+    while ((pos = body.find(needle, pos)) != std::string::npos) {
+        if (pos > 0 && body[pos - 1] == '\\') { pos += needle.size(); continue; }
+        size_t p = pos + needle.size();
+        BpeDetokenizer::skip_ws(body, p);
+        if (p < body.size() && body[p] == ':') return true;
+        pos += needle.size();
+    }
+    return false;
+}
+
+// Match text-only tokenizer_helper.py contract on /v1/chat/completions & /v1/messages:
+// Inkling-2's chat_template.jinja defaults to reasoning_effort=0.9 (high thinking) when omitted,
+// which can burn small max_tokens budgets inside <|content_thinking|> and return empty content.
+// Unless the caller explicitly sets thinking/enable_thinking/reasoning_effort/reasoning,
+// inject "enable_thinking":false so mm-sidecar renders reasoning_effort="none".
+static std::string_view maybe_inject_mm_default_thinking_off(const std::string& raw_body, std::string& scratch) {
+    if (has_json_key(raw_body, "thinking") ||
+        has_json_key(raw_body, "enable_thinking") ||
+        has_json_key(raw_body, "reasoning_effort") ||
+        has_json_key(raw_body, "reasoning")) {
+        return raw_body;
+    }
+    size_t lb = raw_body.find('{');
+    if (lb == std::string::npos) return raw_body;
+    scratch.clear();
+    scratch.reserve(raw_body.size() + 28);
+    scratch.append(raw_body, 0, lb + 1);
+    scratch.append("\"enable_thinking\":false,");
+    scratch.append(raw_body, lb + 1, std::string::npos);
+    return scratch;
+}
+
+static bool send_ctx_limit_400(int fd, uint32_t prompt_len, uint32_t max_ctx, bool keep_alive) {
+    char msg[256];
+    snprintf(msg, sizeof(msg),
+        "{\"error\":{\"message\":\"Prompt length (%u tokens) exceeds or equals model max_ctx (%u tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+        prompt_len, max_ctx);
+    return send_http_json(fd, 400, "Bad Request", msg, keep_alive);
+}
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bool has_tok = false) {
     TokGuard tg(sc->worker, has_tok);
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
-    if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
-    }
-
     auto greq = std::make_shared<GenRequest>();
-    greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
-    greq->temperature = pp.temperature;
-    greq->top_p = pp.top_p;
-    greq->top_k = pp.top_k;
-    greq->seed = pp.seed;
-    greq->stop_strings = std::move(pp.stop_strings);
+    bool stream = false;
+    bool include_usage = false;
+    std::string req_model;
+
+    if (mm_sidecar::has_multimodal_content(req.body)) {
+        // Release text-only TokenizerPool batching guard immediately so vision encoding never stalls text bursts!
+        tg.done();
+        if (!sc->mm_client) {
+            return send_http_json(fd, 500, "Internal Server Error",
+                "{\"error\":{\"message\":\"multimodal sidecar client not initialized\",\"type\":\"server_error\"}}",
+                req.keep_alive);
+        }
+        std::string mm_body_scratch;
+        std::string_view mm_send_body = maybe_inject_mm_default_thinking_off(req.body, mm_body_scratch);
+        mm_sidecar::MMResult mm = sc->mm_client->encode_raw_request(mm_send_body, "/v1/chat/completions");
+        if (!mm.ok) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"" + json_escape(mm.error) + "\",\"type\":\"invalid_request_error\"}}",
+                req.keep_alive);
+        }
+        if (mm.seq_len == 0u) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"multimodal encoder returned empty prompt\",\"type\":\"invalid_request_error\"}}",
+                req.keep_alive);
+        }
+        if (mm.num_mm_tokens > 0u && mm.hidden_size != ink2::H) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"multimodal hidden_size mismatch\",\"type\":\"invalid_request_error\"}}",
+                req.keep_alive);
+        }
+        if (mm.seq_len >= sc->eng->max_global_ctx) {
+            return send_ctx_limit_400(fd, mm.seq_len, sc->eng->max_global_ctx, req.keep_alive);
+        }
+        greq->prompt_ids.resize(mm.seq_len);
+        for (uint32_t i = 0u; i < mm.seq_len; ++i) {
+            greq->prompt_ids[i] = (mm.input_ids[i] >= 0) ? (uint32_t)mm.input_ids[i] : 0u;
+        }
+        greq->mm_positions   = std::move(mm.mm_positions);
+        greq->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+        greq->num_mm_tokens  = mm.num_mm_tokens;
+        stream        = mm.parsed.stream;
+        include_usage = parse_include_usage_flag(req.body);
+        req_model     = std::move(mm.parsed.model);
+        int max_avail = (int)(sc->eng->max_global_ctx - mm.seq_len);
+        greq->max_tokens   = std::clamp(mm.parsed.max_tokens, 1, max_avail);
+        greq->temperature  = mm.parsed.temperature;
+        greq->top_p        = mm.parsed.top_p;
+        greq->top_k        = mm.parsed.top_k;
+        greq->seed         = mm.parsed.has_seed
+            ? mm.parsed.seed
+            : ((mm.parsed.temperature > 1e-6f)
+                ? ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFull)
+                : 42ull);
+        greq->stop_strings = std::move(mm.parsed.stop_strings);
+    } else {
+        ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+        if (!pp.ok) {
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        }
+        if (pp.ids.size() >= sc->eng->max_global_ctx) {
+            return send_ctx_limit_400(fd, (uint32_t)pp.ids.size(), sc->eng->max_global_ctx, req.keep_alive);
+        }
+        int max_avail = (int)(sc->eng->max_global_ctx - (uint32_t)pp.ids.size());
+        greq->prompt_ids   = std::move(pp.ids);
+        greq->max_tokens   = std::clamp(pp.max_tokens, 1, max_avail);
+        greq->temperature  = pp.temperature;
+        greq->top_p        = pp.top_p;
+        greq->top_k        = pp.top_k;
+        greq->seed         = pp.seed;
+        greq->stop_strings = std::move(pp.stop_strings);
+        stream             = pp.stream;
+        include_usage      = pp.include_usage;
+        req_model          = std::move(pp.model);
+    }
     sc->worker->submit(greq);
     tg.done();
 
     std::string req_id = gen_hex_id("chatcmpl-", 16);
     long long created = (long long)time(nullptr);
-    std::string esc_model = json_escape(pp.model.empty() ? sc->model_id : pp.model);
+    std::string esc_model = json_escape(req_model.empty() ? sc->model_id : req_model);
 
     InklingTokenState tstate;
     uint32_t pt = (uint32_t)greq->prompt_ids.size(), ct = 0, gt = 0;
     const char* finish_reason = "length";
 
-    if (pp.stream) {
+    if (stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         std::string content_tail;
         bool first_delta = true;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            int rc = greq->pop_event_timeout(ev, 10000);
+            if (rc == 0) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1588,7 +1821,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, bo
            .append(std::to_string(created)).append(",\"model\":\"").append(esc_model)
            .append("\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"")
            .append(finish_reason).append("\"}]");
-        if (pp.include_usage) {
+        if (include_usage) {
             fin.append(",\"usage\":{\"prompt_tokens\":").append(std::to_string(pt))
                .append(",\"completion_tokens\":").append(std::to_string(gt))
                .append(",\"total_tokens\":").append(std::to_string(pt + gt))
@@ -1649,10 +1882,14 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (pp.ids.size() >= sc->eng->max_global_ctx) {
+        return send_ctx_limit_400(fd, (uint32_t)pp.ids.size(), sc->eng->max_global_ctx, req.keep_alive);
+    }
+    int max_avail = (int)(sc->eng->max_global_ctx - (uint32_t)pp.ids.size());
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::clamp(pp.max_tokens, 1, max_avail);
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1673,7 +1910,12 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         std::string tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            int rc = greq->pop_event_timeout(ev, 10000);
+            if (rc == 0) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1749,30 +1991,83 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req, bool has_tok = false) {
     TokGuard tg(sc->worker, has_tok);
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
-    if (!pp.ok) {
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
-    }
-
     auto greq = std::make_shared<GenRequest>();
-    greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
-    greq->temperature = pp.temperature;
-    greq->top_p = pp.top_p;
-    greq->top_k = pp.top_k;
-    greq->seed = pp.seed;
-    greq->stop_strings = std::move(pp.stop_strings);
+    bool stream = false;
+    std::string req_model;
+
+    if (mm_sidecar::has_multimodal_content(req.body)) {
+        tg.done();
+        if (!sc->mm_client) {
+            return send_http_json(fd, 500, "Internal Server Error",
+                "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"multimodal sidecar client not initialized\"}}",
+                req.keep_alive);
+        }
+        std::string mm_body_scratch;
+        std::string_view mm_send_body = maybe_inject_mm_default_thinking_off(req.body, mm_body_scratch);
+        mm_sidecar::MMResult mm = sc->mm_client->encode_raw_request(mm_send_body, "/v1/messages");
+        if (!mm.ok) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(mm.error) + "\"}}",
+                req.keep_alive);
+        }
+        if (mm.seq_len == 0u || (mm.num_mm_tokens > 0u && mm.hidden_size != ink2::H)) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid multimodal prompt or hidden_size\"}}",
+                req.keep_alive);
+        }
+        if (mm.seq_len >= sc->eng->max_global_ctx) {
+            return send_ctx_limit_400(fd, mm.seq_len, sc->eng->max_global_ctx, req.keep_alive);
+        }
+        greq->prompt_ids.resize(mm.seq_len);
+        for (uint32_t i = 0u; i < mm.seq_len; ++i) {
+            greq->prompt_ids[i] = (mm.input_ids[i] >= 0) ? (uint32_t)mm.input_ids[i] : 0u;
+        }
+        greq->mm_positions   = std::move(mm.mm_positions);
+        greq->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+        greq->num_mm_tokens  = mm.num_mm_tokens;
+        stream    = mm.parsed.stream;
+        req_model = std::move(mm.parsed.model);
+        int max_avail = (int)(sc->eng->max_global_ctx - mm.seq_len);
+        greq->max_tokens   = std::clamp(mm.parsed.max_tokens, 1, max_avail);
+        greq->temperature  = mm.parsed.temperature;
+        greq->top_p        = mm.parsed.top_p;
+        greq->top_k        = mm.parsed.top_k;
+        greq->seed         = mm.parsed.has_seed
+            ? mm.parsed.seed
+            : ((mm.parsed.temperature > 1e-6f)
+                ? ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFull)
+                : 42ull);
+        greq->stop_strings = std::move(mm.parsed.stop_strings);
+    } else {
+        ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+        if (!pp.ok) {
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        }
+        if (pp.ids.size() >= sc->eng->max_global_ctx) {
+            return send_ctx_limit_400(fd, (uint32_t)pp.ids.size(), sc->eng->max_global_ctx, req.keep_alive);
+        }
+        int max_avail = (int)(sc->eng->max_global_ctx - (uint32_t)pp.ids.size());
+        greq->prompt_ids   = std::move(pp.ids);
+        greq->max_tokens   = std::clamp(pp.max_tokens, 1, max_avail);
+        greq->temperature  = pp.temperature;
+        greq->top_p        = pp.top_p;
+        greq->top_k        = pp.top_k;
+        greq->seed         = pp.seed;
+        greq->stop_strings = std::move(pp.stop_strings);
+        stream             = pp.stream;
+        req_model          = std::move(pp.model);
+    }
     sc->worker->submit(greq);
     tg.done();
 
     std::string msg_id = gen_hex_id("msg_", 16);
-    std::string esc_model = json_escape(pp.model.empty() ? sc->model_id : pp.model);
+    std::string esc_model = json_escape(req_model.empty() ? sc->model_id : req_model);
 
     InklingTokenState tstate;
     uint32_t pt = (uint32_t)greq->prompt_ids.size(), ct = 0, gt = 0;
     const char* stop_reason = "max_tokens";
 
-    if (pp.stream) {
+    if (stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         std::string start_ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" +
             msg_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + esc_model +
@@ -1784,7 +2079,12 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1; // 0 = thinking, 1 = text
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            int rc = greq->pop_event_timeout(ev, 10000);
+            if (rc == 0) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1905,6 +2205,13 @@ static void handle_client(int fd, ServerCtx* sc, bool has_accept_tok) {
     while (true) {
         HttpRequest req;
         if (!read_http_request(fd, rbuf, req)) break;
+        if (req.payload_too_large) {
+            atg.release();
+            send_http_json(fd, 413, "Payload Too Large",
+                "{\"error\":{\"message\":\"Request body exceeds 256 MiB limit.\",\"type\":\"invalid_request_error\"}}",
+                false);
+            break;
+        }
         bool ok = false;
         if (req.method == "GET" && (req.path == "/health" || req.path == "/stats")) {
             atg.release();
@@ -2042,6 +2349,12 @@ int main(int argc, char** argv) {
     sc.worker = &worker;
     sc.detok = &detok;
     sc.tok_client = &tok_client;
+    {
+        // Lazy persistent MLX vision sidecar (spawns ONLY on first multimodal request -> +0 ms boot, +0 GiB RSS!)
+        mm_sidecar::Config mm_cfg;
+        mm_cfg.model_dir = model_dir;
+        sc.mm_client = std::make_unique<mm_sidecar::Client>(mm_cfg);
+    }
     sc.model_id = model_id;
     sc.enable_dspark = enable_dspark;
 
@@ -2058,8 +2371,8 @@ int main(int argc, char** argv) {
     g_listen_fd.store(lfd);
 
     double ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[inkling2-mtplx-http] Ready on http://%s:%d in %.2fs (drafter=%s, max_ctx=%u, max_slots=%u, draft_k=%d)\n",
-            host.c_str(), port, ready_s, eng.drafter_name(), eng.max_global_ctx, eng.n_slots, draft_k);
+    fprintf(stderr, "[inkling2-mtplx-http] Ready on http://%s:%d in %.2fs (drafter=%s, max_ctx=%u, unit_ctx=%u, max_slots=%u, draft_k=%d, vision=lazy-mm-sidecar)\n",
+            host.c_str(), port, ready_s, eng.drafter_name(), eng.max_global_ctx, eng.unit_global_ctx, eng.n_slots, draft_k);
 
     while (!g_shutdown.load()) {
         sockaddr_in cli{};
@@ -2074,6 +2387,7 @@ int main(int argc, char** argv) {
     }
 
     worker.shutdown();
+    sc.mm_client.reset();
     tok_client.stop();
     eng.shutdown();
     return 0;

@@ -75,6 +75,15 @@ uint32_t ink2_prefill(void* handle, uint32_t slot, const uint32_t* tokens, uint3
         slot, tokens, n_tokens, temperature, top_p, top_k, observe_dspark != 0, nullptr);
 }
 
+uint32_t ink2_prefill_embeds(void* handle, uint32_t slot, const uint32_t* tokens, uint32_t n_tokens,
+                             const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+                             float temperature, float top_p, int top_k, int observe_dspark) {
+    if (!handle) return 0;
+    return static_cast<ink2::Inkling2Engine*>(handle)->prefill_embeds(
+        slot, tokens, n_tokens, mm_positions, mm_embeds_bf16, num_mm_tokens,
+        temperature, top_p, top_k, observe_dspark != 0, nullptr);
+}
+
 uint32_t ink2_decode_ar(void* handle, uint32_t slot, uint32_t tok,
                         float temperature, float top_p, int top_k, int observe_dspark) {
     if (!handle) return 0;

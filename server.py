@@ -718,7 +718,7 @@ def main():
     p.add_argument("--no-dspark", action="store_true", help="Disable speculative decoding (pure AR)")
     p.add_argument("--drafter", default=None, choices=["auto", "dflash2", "dspark", "none"], help="Speculative drafter selection (env INK_DRAFTER)")
     p.add_argument("--dflash2-dir", default=None, help="Path to NVFP4 DFlash2 checkpoint directory (env INK_DFLASH2_DIR)")
-    p.add_argument("--max-ctx", type=int, default=None, help="Max global KV context length (4096..131072, env INK_MAX_CTX)")
+    p.add_argument("--max-ctx", type=int, default=None, help="Max global KV context length (4096..1048576, env INK_MAX_CTX)")
     p.add_argument("--q4-df2-head", action="store_true", help="Use Q4-32K shortlist head for DFlash2 instead of BF16-32K")
     p.add_argument("--draft-k", type=int, default=int(os.environ.get("DRAFT_K") or os.environ.get("INK2_DRAFT_K") or 7), help="Speculative draft horizon K (1..7)")
     p.add_argument("--bf16-head", action="store_true", help="Keep DSpark draft head in BF16 instead of Q4")

@@ -58,7 +58,7 @@ Options:
   --model-dir PATH        Target model weights directory (default: $MODEL_DIR)
   --model-id NAME         Served OpenAI/Anthropic model ID (default: $MODEL_ID)
   --draft-k K             Speculative draft horizon K (default: $DRAFT_K)
-  --max-ctx N             Max global KV context length (4096..131072)
+  --max-ctx N             Max global KV context length (4096..1048576; default 1048576 on >=256 GiB)
   --drafter MODE          Drafter mode: auto|dflash2|dspark|none
   --dflash2-dir PATH      NVFP4 DFlash2 checkpoint directory
   --no-dspark             Disable speculative decoding (pure AR)
@@ -71,8 +71,9 @@ Options:
 Environment variables:
   MODEL_DIR / INK2_MODEL_DIR, HOST / INK2_HOST, PORT / INK2_PORT, MODEL_ID / INK2_MODEL_ID,
   DRAFT_K / INK2_DRAFT_K, PYTHON_BIN / INK2_PYTHON, INKLING_USE_PYTHON_SERVER=0|1,
-  INK_DFLASH2_DIR, INK_MAX_CTX, INK_MAX_SLOTS, INK_GPU_TOPK_MODE=hybrid|all|off,
-  INK_MAX_TREE_BR, INK_MAX_TREE_B, INK_C4_MAX_M, INK_TREE_PENALTY_MS
+  INK_DFLASH2_DIR, INK_MAX_CTX, INK_MAX_SLOTS, INK_PREFIX_CACHE_MAX, INK_GPU_TOPK_MODE=hybrid|all|off,
+  INK_MAX_TREE_BR, INK_MAX_TREE_B, INK_C4_MAX_M, INK_TREE_PENALTY_MS,
+  MM_SIDECAR_DIR, MM_INKLING2_MAX_PIXELS, MM_MAX_TOTAL_TOKENS
 EOF
 }
 
@@ -105,7 +106,7 @@ URL="http://127.0.0.1:${PORT}"
 
 METALLIB_PATH="$DIR/build/inkling2_mtplx.metallib"
 ensure_built() {
-  if [[ ! -f "$DIR/build/inkling2_mtplx.metallib" ]]; then
+  if [[ ! -f "$DIR/build/inkling2_mtplx.metallib" || "$DIR/metal/kernels_inkling2.metal" -nt "$DIR/build/inkling2_mtplx.metallib" ]]; then
     if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
       echo "Building inkling2_mtplx.metallib..."
       make -j8 metallib

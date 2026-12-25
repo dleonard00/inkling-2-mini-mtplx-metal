@@ -16,14 +16,14 @@ using namespace mpp::tensor_ops;
 
 constant constexpr uint INK_H = 2304u;
 constant constexpr uint INK_HQ = 24u;
-constant constexpr uint INK_HKV = 8u;
-constant constexpr uint INK_GQA = 3u;
-constant constexpr uint INK_HD = 128u;
-constant constexpr uint INK_DREL = 16u;
+[[maybe_unused]] constant constexpr uint INK_HKV = 8u;
+[[maybe_unused]] constant constexpr uint INK_GQA = 3u;
+[[maybe_unused]] constant constexpr uint INK_HD = 128u;
+[[maybe_unused]] constant constexpr uint INK_DREL = 16u;
 constant constexpr uint INK_RELEXT = 1024u;
-constant constexpr uint INK_EXPERTS = 128u;
-constant constexpr uint INK_TOPK = 8u;
-constant constexpr uint INK_INTER = 1152u;
+[[maybe_unused]] constant constexpr uint INK_EXPERTS = 128u;
+[[maybe_unused]] constant constexpr uint INK_TOPK = 8u;
+[[maybe_unused]] constant constexpr uint INK_INTER = 1152u;
 constant constexpr float INK_EPS = 1e-6f;
 constant constexpr float INK_AR_SCALE = 0.020833333333333332f; // 1 / sqrt(2304) = 1 / 48
 constant constexpr float INK_QK_CLIP = 22.627416997969522f;
@@ -32,6 +32,49 @@ constant constexpr float INK_ATTN_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
 constant constexpr float INK_LOG2E = 1.4426950408889634f;
 constant constexpr float INK_SCONV_SCALE = 0.4472135954999579f; // 1 / sqrt(5)
 constant constexpr float INK_DCONV_SCALE = 0.3333333333333333f; // 1 / 3
+
+// Exact 64-bit Q0.64 turns-per-position RoPE tables (exact mod 2*pi up to pos=2^32-1, err < 2e-8 at pos=1,048,576!)
+constant constexpr float INK_Q32_TO_RAD = 1.46291807926715968105e-9f; // 2*pi / 2^32
+constant constexpr uint64_t DF2_ROPE_Q64[64] = {
+    0x28be60db9391054aull, 0x234855e55644662full, 0x1e8dae29db02bb88ull, 0x1a754bcdf1528959ull,
+    0x16e96ecaebf83f44ull, 0x13d7416a896a28aaull, 0x112e743e936615eeull, 0x0ee0e780ee2a8099ull,
+    0x0ce2601005b0277cull, 0x0b28467931a8dd3dull, 0x09a96eb80f7efaf3ull, 0x085de7800fb32dcbull,
+    0x073ed00d7f5d2561ull, 0x0646339e03ecc18bull, 0x056ee9ce86c0d77bull, 0x04b47b368f3b0d41ull,
+    0x041309af8ec1b3bbull, 0x03873bca223a0a38ull, 0x030e2b042f8045f4ull, 0x02a5546164eea756ull,
+    0x024a8b144acc0654ull, 0x01fbecf10dbdd0deull, 0x01b7d86ca8570231ull, 0x017ce3f34b04400full,
+    0x0149d66800919d8cull, 0x011da0a5b82a7c86ull, 0x00f757df34bfe5e5ull, 0x00d630c00191eafbull,
+    0x00b97b348cbc83bdull, 0x00a09ec3006479c1ull, 0x008b176173e0158cull, 0x007872b8a7ec4e20ull,
+    0x00684dc4c179c52cull, 0x005a52c769d29a9full, 0x004e37806b266d65ull, 0x0043bba356e4aa55ull,
+    0x003aa782077acd6full, 0x0032cae4e7c62e7dull, 0x002bfc0adda24d05ull, 0x002616cb87806cceull,
+    0x0020fbd73341c2f4ull, 0x001c9010926aa60dull, 0x0018bbfcb87996fdull, 0x00156b46668e977full,
+    0x00128c520e12d9f9ull, 0x00100fe04cd6d8faull, 0x000de8bcf1fccef4ull, 0x000c0b78dd97a16aull,
+    0x000a6e2d468c2d51ull, 0x00090847242ea910ull, 0x0007d259a450a48aull, 0x0006c5f6bbe3aaa2ull,
+    0x0005dd8d00bf7af1ull, 0x0005144a172d6b0cull, 0x000466011629d480ull, 0x0003cf145a59a47bull,
+    0x00034c6251ecf9e5ull, 0x0002db34db71109bull, 0x00027932df3f5be6ull, 0x00022453d70e425aull,
+    0x0001dad5016848ffull, 0x00019b3007af15b3ull, 0x00016412e4ffae4cull, 0x00013458e2f59024ull,
+};
+constant constexpr uint64_t DSP_ROPE_Q64[64] = {
+    0x28be60db9391054aull, 0x20d53d2925f67455ull, 0x1a754bcdf1528959ull, 0x1552352f8941b08dull,
+    0x112e743e936615eeull, 0x0dd875b948b28eadull, 0x0b28467931a8dd3dull, 0x08fdb50634ad64e9ull,
+    0x073ed00d7f5d2561ull, 0x05d6afb33f733a7bull, 0x04b47b368f3b0d41ull, 0x03ca9f315c34f772ull,
+    0x030e2b042f8045f4ull, 0x02764dd2da302666ull, 0x01fbecf10dbdd0deull, 0x01994ece8966ef84ull,
+    0x0149d66800919d8cull, 0x0109cc07b015a4ebull, 0x00d630c00191eafbull, 0x00ac9a8b11cb9296ull,
+    0x008b176173e0158cull, 0x007015edf6892b10ull, 0x005a52c769d29a9full, 0x0048c94f8f79e94eull,
+    0x003aa782077acd6full, 0x002f442137d117bbull, 0x002616cb87806cceull, 0x001eb19a1cf78363ull,
+    0x0018bbfcb87996fdull, 0x0013ee9518d1aadcull, 0x00100fe04cd6d8faull, 0x000cf185f65ff0feull,
+    0x000a6e2d468c2d51ull, 0x000867bdbcb5c01eull, 0x0006c5f6bbe3aaa2ull, 0x0005754d1a81587full,
+    0x000466011629d480ull, 0x00038b61b8a6110aull, 0x0002db34db71109bull, 0x00024d3cad9ee4b5ull,
+    0x0001dad5016848ffull, 0x00017ea3c3643613ull, 0x00013458e2f59024ull, 0x0000f87aac61553dull,
+    0x0000c83c2a081074ull, 0x0000a15b9a548735ull, 0x0000820768b7bde8ull, 0x000068c8660680c0ull,
+    0x000054703b647f64ull, 0x0000440b458d556aull, 0x000036d52f1b06a3ull, 0x00002c2fc14c3c4eull,
+    0x0000239b7d4cc4a1ull, 0x00001cb1a55dd54bull, 0x0000171f6e711b4aull, 0x000012a220a7cd4aull,
+    0x00000f03f853d5b6ull, 0x00000c19a21a93bcull, 0x000009c0341a7f16ull, 0x000007db8bce124full,
+    0x00000654fd1ccb29ull, 0x0000051a42d73feaull, 0x0000041ca3eab5faull, 0x00000350430ff7cbull,
+};
+inline float q64_rope_angle(uint64_t step_q64, uint pos) {
+    uint64_t frac = (uint64_t)pos * step_q64;
+    return (float)(frac >> 32) * INK_Q32_TO_RAD;
+}
 
 // ============================================================================
 // 1. Embedding + RMSNorm + Unit-RMS + Fused AttnRes
@@ -71,6 +114,27 @@ kernel void ink_embed_norm(
     device bfloat* dst = out + (uint64_t)row * p.H;
     for (uint d = tid; d < p.H; d += 256u) {
         dst[d] = (bfloat)((float)x[d] * inv * (float)weight[d]);
+    }
+}
+
+// Scatter BF16 multimodal vision embeddings into post-embed_norm h_buf [rows, H]
+// Inkling-2 vision contract: text tokens pass through embed_norm(embed_tokens), then vision
+// embeddings are scattered directly into the post-embed_norm hidden states.
+// Grid: (n_mm, 1, 1), TG: (256, 1, 1)
+kernel void ink_scatter_embeds(
+    device const uint* mm_local_pos [[buffer(0)]], // [n_mm] local row index in [0..chunk_cnt)
+    device const bfloat* mm_src     [[buffer(1)]], // [n_mm, H] BF16
+    device bfloat* h_dst            [[buffer(2)]], // [chunk_cnt, H] BF16
+    constant InkEmbedParams& p      [[buffer(3)]], // rows = n_mm, H = 2304
+    uint idx                        [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_position_in_threadgroup]]
+) {
+    if (idx >= p.rows) return;
+    uint row = mm_local_pos[idx];
+    device const bfloat* src = mm_src + (uint64_t)idx * p.H;
+    device bfloat* dst = h_dst + (uint64_t)row * p.H;
+    for (uint d = tid; d < p.H; d += 256u) {
+        dst[d] = src[d];
     }
 }
 
@@ -1393,12 +1457,12 @@ struct InkPrepParams {
     uint rows;
     uint in_stride;    // 15120 (local in_proj) or 13072 (global q_proj)
     uint r_col_off;    // 8192 (local) or 6144 (global)
-    uint kv_ring;      // 1024 for local SWA, or max_global_ctx for global
+    uint kv_ring;      // 5248 for local SWA, or global_pool_pos for global
     uint is_global;    // bit0: global log_tau, bit1: hm_q, bit2: tree_mode (phys KV pos = tree_base_pos + row)
     uint log_floor;    // 8192
     float log_alpha;   // 0.1
-    uint slot_kv_stride; // elements per slot in k_cache/v_cache (= 8 * kv_ring * 128)
     uint tree_base_pos;
+    uint64_t slot_kv_stride; // elements per slot in k_cache/v_cache (64-bit: zero overflow at >=1M ctx!)
 };
 
 // Grid: (rows, 64, 1), TG: (128, 1, 1)
@@ -1504,12 +1568,13 @@ struct InkAttnParams {
     uint in_stride;    // 15120 (local) or 13072 (global)
     uint gate_col_off; // 8960 (local) or 6912 (global)
     uint sink_col_off; // 15104 (local) or 13056 (global)
-    uint kv_ring;      // 1024 (local) or max_global_ctx (global)
+    uint kv_ring;      // 5248 (local) or global_pool_pos (global)
     uint window;       // 1024 (local) or 0 (global)
     uint num_splits;   // 1 for single-pass fused gate, >1 for split-KV
-    uint slot_kv_stride;
     uint tree_base_pos;
     uint tree_enabled;
+    uint _pad;
+    uint64_t slot_kv_stride;
     uint tree_anc_lo[16];
     uint tree_anc_hi[16];
 };
@@ -1686,9 +1751,10 @@ struct InkFlashParams {
     uint in_stride;    // 15120 or 13072
     uint gate_col_off;
     uint sink_col_off;
-    uint kv_ring;      // 1024 (local) or max_global_ctx (global)
+    uint kv_ring;      // 5248 (local) or global_pool_pos (global)
     uint window;       // 1024 (local) or 0 (global)
-    uint slot_kv_off;  // slot * slot_kv_stride (or 0 for slot 0)
+    uint _pad;
+    uint64_t slot_kv_off;  // (uint64_t)slot * slot_kv_stride (64-bit: zero overflow at >=1M ctx!)
 };
 
 // Grid: (ceil(L/32), 48, 1), TG: (128, 1, 1)
@@ -4541,7 +4607,7 @@ struct InkDsparkQkvParams {
 };
 
 inline float dspark_rope_angle(uint d, uint pos) {
-    return (float)pos * metal::precise::pow(1e6f, -(float)(d & 63u) / 64.0f);
+    return q64_rope_angle(DSP_ROPE_Q64[d & 63u], pos);
 }
 
 // Grid: (rows * 32, 1, 1) for mode 0 (24Q + 8K) or (rows * 8, 1, 1) for mode 1 (8 ctx K+V), TG: (128, 1, 1)
@@ -6239,11 +6305,10 @@ struct InkFusedQkvPrepParams {
     uint flags;        // bit0=is_glob, bit1=hm_q, bit2=tree_mode, bit4=save_xp, bit5=var_rows
     uint log_floor;
     float log_alpha;
-    uint slot_kv_stride;
     uint tree_base_pos;
     uint n_slots;
     uint rows_per_slot;
-    uint _pad;
+    uint64_t slot_kv_stride;
     uint slot_off[64];
     uint slot_cnt[64];
     uint slot_id[64];
@@ -6935,9 +7000,9 @@ kernel void ink_df2_prep_batch(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    float a0 = (float)pos * (1.0f / metal::precise::pow(p.theta, (float)(2u * lane) / 128.0f));
+    float a0 = q64_rope_angle(DF2_ROPE_Q64[lane], pos);
     float c0 = (float)(bfloat)metal::precise::cos(a0), s0 = (float)(bfloat)metal::precise::sin(a0);
-    float a1 = (float)pos * (1.0f / metal::precise::pow(p.theta, (float)(2u * (lane + 32u)) / 128.0f));
+    float a1 = q64_rope_angle(DF2_ROPE_Q64[lane + 32u], pos);
     float c1 = (float)(bfloat)metal::precise::cos(a1), s1 = (float)(bfloat)metal::precise::sin(a1);
 
     uint64_t kv_off = (((uint64_t)phys_slot * p.kv_heads + head) * p.ring + rpos) * 128ull;
@@ -9028,16 +9093,16 @@ kernel void ink_df2_prep_obs_batch(
         float a = (float)x[lane + 32u * j];
         v[j] = a; ss += a * a;
     }
-    float inv = rsqrt(simd_sum(ss) / 128.0f + p.eps);
+    float inv = metal::precise::rsqrt(simd_sum(ss) / 128.0f + p.eps);
     float nrm[128];
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < 4u; ++j) {
         uint d = lane + 32u * j;
         nrm[d] = (float)(bfloat)((float)(bfloat)(v[j] * inv) * (float)k_nw[d]);
     }
-    float a0 = (float)pos * (1.0f / metal::precise::pow(p.theta, (float)(2u * lane) / 128.0f));
+    float a0 = q64_rope_angle(DF2_ROPE_Q64[lane], pos);
     float c0 = (float)(bfloat)metal::precise::cos(a0), s0 = (float)(bfloat)metal::precise::sin(a0);
-    float a1 = (float)pos * (1.0f / metal::precise::pow(p.theta, (float)(2u * (lane + 32u)) / 128.0f));
+    float a1 = q64_rope_angle(DF2_ROPE_Q64[lane + 32u], pos);
     float c1 = (float)(bfloat)metal::precise::cos(a1), s1 = (float)(bfloat)metal::precise::sin(a1);
 
     uint64_t kv_off = (((uint64_t)phys_slot * p.kv_heads + head) * p.ring + rpos) * 128ull;
@@ -9927,8 +9992,7 @@ struct InkSlotAttnParams {
     uint sink_col_off;
     uint kv_ring;
     uint window;
-    uint slot_kv_stride;
-    uint _pad;
+    uint64_t slot_kv_stride;
     uint slot_off[64];
     uint slot_cnt[64];
     uint slot_id[64];

@@ -71,12 +71,67 @@ def main():
     MAX_PARA_CACHE = 64
     MAX_FULL_CACHE = 128
     MAX_LCP_CACHE = 8
+    MAX_CACHE_CHARS = 512_000      # Cap cached prompt length (~128K tokens) so 262K-1M prompts never bloat 8 workers
+    MAX_LCP_CHARS = 262_144        # Avoid allocating 1M-tuple offset_mapping on >64K prompts
+    MAX_CACHE_BYTES = 32 * 1024 * 1024  # 32 MiB hard total byte cap per worker across full/prefix/para caches
+    cache_bytes = {"full": 0, "prefix": 0, "para": 0}
+
+    def _est_bytes(s: str, ids_list) -> int:
+        return len(s) + len(ids_list) * 16
+
+    def _put_bounded(cache: OrderedDict, key: str, val, max_entries: int, bucket: str, nbytes: int):
+        if len(key) > MAX_CACHE_CHARS or nbytes > MAX_CACHE_BYTES // 2:
+            return
+        if key in cache:
+            cache.move_to_end(key)
+            return
+        cache[key] = (val, nbytes)
+        cache_bytes[bucket] += nbytes
+        while len(cache) > max_entries or (sum(cache_bytes.values()) > MAX_CACHE_BYTES and len(cache) > 1):
+            _, (_, eb) = cache.popitem(last=False)
+            cache_bytes[bucket] = max(0, cache_bytes[bucket] - eb)
+
+    def _encode_chunked(text: str, chunk_chars: int = 32768):
+        n = len(text)
+        if n <= chunk_chars:
+            return tok.encode(text, add_special_tokens=False)
+        ids_out = []
+        pos = 0
+        while pos < n:
+            end = min(n, pos + chunk_chars)
+            if end < n:
+                cut = -1
+                nl = text.rfind("\n", pos + 1024, end)
+                while nl > pos + 1024:
+                    nxt = text[nl + 1]
+                    if not nxt.isspace() and nxt != "<":
+                        cut = nl + 1
+                        break
+                    nl = text.rfind("\n", pos + 1024, nl)
+                if cut < 0:
+                    sp = text.rfind(" ", pos + 1024, end - 2)
+                    while sp > pos + 1024:
+                        if not text[sp - 1].isspace() and text[sp + 1].isalnum():
+                            cut = sp
+                            break
+                        sp = text.rfind(" ", pos + 1024, sp)
+                if cut < 0:
+                    # Never split inside a special token <|...|>
+                    lt = text.rfind("<|", max(pos, end - 48), end)
+                    gt = text.rfind("|>", max(pos, end - 48), end)
+                    if lt > gt and lt > pos:
+                        cut = lt
+                if cut > pos:
+                    end = cut
+            ids_out.extend(tok.encode(text[pos:end], add_special_tokens=False))
+            pos = end
+        return ids_out
 
     def encode_fast(rendered: str):
         hit = full_cache.get(rendered)
         if hit is not None:
             full_cache.move_to_end(rendered)
-            return hit
+            return hit[0]
 
         # Check turn-boundary <|end_message|> prefix cache (walk from longest boundary backwards)
         ids = None
@@ -84,36 +139,39 @@ def main():
             pos = rendered.rfind(END_MSG_STR)
             while pos > 0:
                 cut = pos + len(END_MSG_STR)
-                pref = rendered[:cut]
-                pids = prefix_cache.get(pref)
-                if pids is not None:
-                    prefix_cache.move_to_end(pref)
-                    suffix = rendered[cut:]
-                    sids = tok.encode(suffix, add_special_tokens=False) if suffix else []
-                    ids = pids + sids
-                    break
+                if cut <= MAX_CACHE_CHARS:
+                    pref = rendered[:cut]
+                    pentry = prefix_cache.get(pref)
+                    if pentry is not None:
+                        prefix_cache.move_to_end(pref)
+                        pids = pentry[0]
+                        suffix = rendered[cut:]
+                        sids = tok.encode(suffix, add_special_tokens=False) if suffix else []
+                        ids = pids + sids
+                        break
                 pos = rendered.rfind(END_MSG_STR, 0, pos)
 
         # Level-2: \n\n paragraph-boundary BPE prefix LRU (O(1) dict hit with 1-token self-verification!)
-        if ids is None and len(rendered) >= 512 and para_cache:
+        if ids is None and 512 <= len(rendered) <= MAX_CACHE_CHARS + 65536 and para_cache:
             pos = rendered.rfind("\n\n")
             checked = 0
             while pos >= 512 and checked < 16:
                 cut = pos + 2
-                pref = rendered[:cut]
-                entry = para_cache.get(pref)
-                if entry is not None:
-                    para_cache.move_to_end(pref)
-                    pids, anchor_id, anchor_c0 = entry
-                    tail_ids = tok.encode(rendered[anchor_c0:], add_special_tokens=False)
-                    if tail_ids and tail_ids[0] == anchor_id:
-                        ids = pids + tail_ids
-                        break
+                if cut <= MAX_CACHE_CHARS:
+                    pref = rendered[:cut]
+                    pentry = para_cache.get(pref)
+                    if pentry is not None:
+                        para_cache.move_to_end(pref)
+                        pids, anchor_id, anchor_c0 = pentry[0]
+                        tail_ids = tok.encode(rendered[anchor_c0:], add_special_tokens=False)
+                        if tail_ids and tail_ids[0] == anchor_id:
+                            ids = pids + tail_ids
+                            break
                 pos = rendered.rfind("\n\n", 0, pos)
                 checked += 1
 
-        # Self-verifying 1-token-overlap LCP prefix cache for long mid-turn / tail-edit prompts (>=2048 chars)
-        if ids is None and len(rendered) >= 2048 and lcp_cache:
+        # Self-verifying 1-token-overlap LCP prefix cache for long mid-turn / tail-edit prompts (2K..256K chars)
+        if ids is None and 2048 <= len(rendered) <= MAX_LCP_CHARS and lcp_cache:
             best_lcp = 0
             best_entry = None
             for prev_str, prev_ids, prev_offs in lcp_cache:
@@ -154,7 +212,7 @@ def main():
                     tidx -= 1
 
         if ids is None:
-            if len(rendered) >= 1024:
+            if 1024 <= len(rendered) <= MAX_LCP_CHARS:
                 try:
                     enc = tok(rendered, add_special_tokens=False, return_offsets_mapping=True)
                     ids = enc["input_ids"]
@@ -169,31 +227,32 @@ def main():
                         p_added = 0
                         while ppos >= 512 and p_added < 8:
                             cut = ppos + 2
-                            pref = rendered[:cut]
-                            if pref not in para_cache:
-                                # Binary search token whose end <= cut - 1
-                                lo_i, hi_i = 0, len(offs)
-                                while lo_i < hi_i:
-                                    mid = (lo_i + hi_i) // 2
-                                    if offs[mid][1] <= cut:
-                                        lo_i = mid + 1
-                                    else:
-                                        hi_i = mid
-                                tidx = lo_i - 1
-                                if tidx >= 4 and offs[tidx][1] == cut and offs[tidx][0] < cut:
-                                    para_cache[pref] = (ids[:tidx], ids[tidx], offs[tidx][0])
-                                    if len(para_cache) > MAX_PARA_CACHE:
-                                        para_cache.popitem(last=False)
+                            if cut <= MAX_CACHE_CHARS:
+                                pref = rendered[:cut]
+                                if pref not in para_cache:
+                                    # Binary search token whose end <= cut - 1
+                                    lo_i, hi_i = 0, len(offs)
+                                    while lo_i < hi_i:
+                                        mid = (lo_i + hi_i) // 2
+                                        if offs[mid][1] <= cut:
+                                            lo_i = mid + 1
+                                        else:
+                                            hi_i = mid
+                                    tidx = lo_i - 1
+                                    if tidx >= 4 and offs[tidx][1] == cut and offs[tidx][0] < cut:
+                                        pids_slice = ids[:tidx]
+                                        _put_bounded(para_cache, pref, (pids_slice, ids[tidx], offs[tidx][0]),
+                                                     MAX_PARA_CACHE, "para", _est_bytes(pref, pids_slice))
                             p_added += 1
                             ppos = rendered.rfind("\n\n", 0, ppos)
                 except Exception:
-                    ids = tok.encode(rendered, add_special_tokens=False)
+                    ids = _encode_chunked(rendered)
             else:
-                ids = tok.encode(rendered, add_special_tokens=False)
+                ids = _encode_chunked(rendered)
 
-        # Populate prefix cache at EVERY <|end_message|> turn boundary >= 512 chars
-        # (covers BOTH sys-prompt+new-Q warm hits AND 128K multi-turn incremental growth!)
-        if len(rendered) >= 512:
+        # Populate prefix cache at EVERY <|end_message|> turn boundary in [512 .. MAX_CACHE_CHARS]
+        # (covers BOTH sys-prompt+new-Q warm hits AND 128K multi-turn incremental growth without 1M bloat!)
+        if 512 <= len(rendered) <= MAX_CACHE_CHARS:
             em_positions = []
             start = 0
             while True:
@@ -205,16 +264,15 @@ def main():
             tok_em_indices = [i for i, tid in enumerate(ids) if tid == 200010]
             if len(em_positions) == len(tok_em_indices):
                 for cut, tidx in zip(em_positions, tok_em_indices):
-                    if cut >= 512:
+                    if 512 <= cut <= MAX_CACHE_CHARS:
                         pref = rendered[:cut]
                         if pref not in prefix_cache:
-                            prefix_cache[pref] = ids[: tidx + 1]
-                            if len(prefix_cache) > MAX_PREFIX_CACHE:
-                                prefix_cache.popitem(last=False)
+                            pids_slice = ids[: tidx + 1]
+                            _put_bounded(prefix_cache, pref, pids_slice,
+                                         MAX_PREFIX_CACHE, "prefix", _est_bytes(pref, pids_slice))
 
-        full_cache[rendered] = ids
-        if len(full_cache) > MAX_FULL_CACHE:
-            full_cache.popitem(last=False)
+        if len(rendered) <= MAX_CACHE_CHARS:
+            _put_bounded(full_cache, rendered, ids, MAX_FULL_CACHE, "full", _est_bytes(rendered, ids))
         return ids
 
     sys.stdout.write("READY\n")
